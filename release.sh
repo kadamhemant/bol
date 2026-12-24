@@ -84,7 +84,7 @@ const feed = {
 	build: Number(env.BUILD),
 	url: env.URL,
 	sha256: env.SHA256,
-	minimumSystemVersion: "13.0",
+	minimumSystemVersion: "14.0",
 	releasedAt: new Date().toISOString(),
 	notes: env.NOTES ?? "",
 }

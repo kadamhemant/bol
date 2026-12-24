@@ -3,10 +3,15 @@ import PackageDescription
 
 let package = Package(
 	name: "Bol",
-	platforms: [.macOS(.v13)],
+	platforms: [.macOS(.v14)],
+	dependencies: [
+		// Runs the Kokoro voice on the Neural Engine.
+		.package(url: "https://github.com/FluidInference/FluidAudio.git", exact: "0.18.8")
+	],
 	targets: [
 		.executableTarget(
 			name: "Bol",
+			dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
 			path: "src/swift",
 			linkerSettings: [
 				.linkedFramework("AppKit"),

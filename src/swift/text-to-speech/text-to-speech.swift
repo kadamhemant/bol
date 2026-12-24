@@ -10,12 +10,13 @@ import SwiftUI
 // PCM a provider streams, and falls back to the macOS voice when a cloud provider fails.
 
 enum TextToSpeechProviderID: String, Codable, CaseIterable, Identifiable {
-	case openai, noiz, system
+	case kokoro, openai, noiz, system
 	var id: String { rawValue }
 }
 
 struct TextToSpeechSettings: Codable, Equatable {
 	var provider = TextToSpeechProviderID.openai
+	var kokoro = KokoroTextToSpeech.Settings()
 	var openai = OpenAITextToSpeech.Settings()
 	var noiz = NoizTextToSpeech.Settings()
 	var system = SystemTextToSpeech.Settings()
@@ -44,6 +45,7 @@ struct TextToSpeechFailure: Error {
 enum TextToSpeechProviders {
 	static func provider(id: TextToSpeechProviderID) -> TextToSpeechProvider {
 		switch id {
+		case .kokoro: return KokoroTextToSpeech()
 		case .openai: return OpenAITextToSpeech()
 		case .noiz: return NoizTextToSpeech()
 		case .system: return SystemTextToSpeech()
@@ -56,6 +58,12 @@ enum TextToSpeechProviders {
 	static func active(config: Config) -> TextToSpeechProvider {
 		let chosen = provider(id: config.textToSpeech.provider)
 		return chosen.credential.isSatisfied(by: config) ? chosen : SystemTextToSpeech()
+	}
+
+	/// Loads a voice that runs on this Mac ahead of the first reply, so that reply isn't late.
+	static func warmUp(config: Config) {
+		guard !config.isSilentMode, config.textToSpeech.provider == .kokoro, KokoroEngine.isInstalled else { return }
+		Task.detached(priority: .utility) { try? await KokoroEngine.shared.prepare() }
 	}
 }
 
@@ -99,6 +107,7 @@ enum SpeechText {
 
 	/// Short, human version of a provider error.
 	static func friendlyFailure(reason: String) -> String {
+		if reason == KokoroEngine.notInstalledReason { return reason }
 		let r = reason.lowercased()
 		if r.contains("401") || (r.contains("invalid") && r.contains("key")) { return "API key was rejected" }
 		if r.contains("402") || r.contains("payment") || r.contains("credit") || r.contains("quota") {
