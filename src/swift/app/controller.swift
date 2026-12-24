@@ -75,7 +75,11 @@ final class Controller {
 	}
 
 	/// One reply being spoken. Callbacks from an older one are ignored by identity.
-	private final class Speech {}
+	private final class Speech {
+		/// What it answers, shown above it.
+		let prompt: String
+		init(prompt: String) { self.prompt = prompt }
+	}
 
 	var config: Config
 	let audio = AudioCapture()
@@ -103,7 +107,7 @@ final class Controller {
 			updateMic()
 			updateDucking()
 			onStateChange?()
-			if state == .idle, !deferredBackground.isEmpty {
+			if state == .idle, !deferredBackground.isEmpty || pendingAnnouncement != nil {
 				DispatchQueue.main.async { [weak self] in self?.showDeferredBackground() }
 			}
 		}
@@ -131,8 +135,15 @@ final class Controller {
 	private var isThreadShown = false
 	/// Numbers each request sent to the brain; an `idle` for an older one is stale.
 	private var requestSeq = 0
+	/// The latest request when a reply last arrived.
+	private var answeredSeq = 0
 	/// Background results and questions that arrived mid-conversation, shown once Bol is free.
 	private var deferredBackground: [BackgroundEvent] = []
+	/// "I've started on it", waiting for Bol to be free; dropped if that takes too long to still be news.
+	private var pendingAnnouncement: (text: String, at: Date)?
+	/// What's running, for the spoken updates.
+	private var progress = ProgressTracker()
+	private var progressTimer: Timer?
 	private var listening: Listening?
 	private var speech: Speech?
 	private var hasStarted = false
@@ -227,6 +238,8 @@ final class Controller {
 			brainTask = .cancelled
 			brain.interrupt()
 		}
+		pendingAnnouncement = nil
+		progress.end(id: ProgressTracker.conversationId)
 		hud.notice(title: "Stopped", icon: "stop.fill", hideAfter: 1.0)
 		goIdle(lingerSeconds: 1.0)
 	}
@@ -262,6 +275,8 @@ final class Controller {
 		let count = tasks.count
 		tasks.removeAll()
 		deferredBackground.removeAll()
+		pendingAnnouncement = nil
+		progress.removeAll()
 		onStateChange?()
 		hud.notice(title: count == 1 ? "Task stopped" : "\(count) tasks stopped", icon: "stop.fill", hideAfter: 1.6)
 	}
@@ -307,12 +322,14 @@ final class Controller {
 		isThreadShown = isShown
 		requestSeq += 1
 		brain.say(text: Self.message(text: text, files: files), seq: requestSeq)
+		follow(id: ProgressTracker.conversationId, name: nil)
 		if isShown {
 			hud.thinking(prompt: shownText, isAddedToTask: isAddedToTask)
 			state = .thinking
 		} else {
 			hud.notice(title: "On it", detail: shownText, icon: "tray.and.arrow.down", hideAfter: 1.4)
 			goIdle(lingerSeconds: 1.4)
+			acknowledgeIfSlow(seq: requestSeq)
 		}
 		onStateChange?()
 	}
@@ -417,9 +434,10 @@ final class Controller {
 	private func silentModeChanged() {
 		let isSilent = config.isSilentMode
 		if isSilent, case .speaking = state {
+			let prompt = speech?.prompt ?? lastPrompt
 			stopSpeaking()
 			let linger = readingSeconds(text: lastReply)
-			hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: linger)
+			hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: linger)
 			goIdle(lingerSeconds: linger)
 		}
 		if state == .idle {
@@ -490,8 +508,9 @@ final class Controller {
 	private func escapePressed() {
 		switch state {
 		case .speaking:
+			let prompt = speech?.prompt ?? lastPrompt
 			stopSpeaking()
-			hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: readingSeconds(text: lastReply) + 2)
+			hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: readingSeconds(text: lastReply) + 2)
 			goIdle()
 		case .listening(.dictation):
 			abortListening()  // only the dictation: a task Bol is working on carries on
@@ -751,8 +770,12 @@ final class Controller {
 		switch event {
 		case .ready:
 			onBrainState?(.ready)
-		case .tool(_, _, _?):
-			break  // tasks stay out of the way
+		case .tool(let name, _, let job?):
+			progress.note(tool: name, id: job)  // said now and then, not shown: tasks stay out of the way
+		case .progress(let text, let job):
+			Log.info(message: "task progress [\(job)]: \(text)")
+			progress.note(milestone: text, id: job)
+			sayProgress()
 		case .screen(_, _?):
 			showUsingComputer()
 		case .result(let text, let isError, let job?, _):
@@ -784,9 +807,11 @@ final class Controller {
 			switch status {
 			case .running:
 				if !tasks.contains(where: { $0.job == job }) { tasks.append((job, name)) }
+				follow(id: job, name: name)
 			case .done, .failed, .stopped:
 				// A finished task's result arrives (and is removed) just before this.
 				tasks.removeAll { $0.job == job }
+				progress.end(id: job)
 			}
 			onStateChange?()
 		case .mcpStatus(let report):
@@ -806,6 +831,7 @@ final class Controller {
 		case .idle(let seq):
 			guard seq >= requestSeq, brainTask != .idle else { return }  // a newer request is still running
 			brainTask = .idle
+			progress.end(id: ProgressTracker.conversationId)
 			if state == .thinking { goIdle() }
 			onStateChange?()
 		case .interrupted:
@@ -815,6 +841,8 @@ final class Controller {
 			if state == .thinking { goIdle() }
 		case .restarted:
 			brainTask = .idle
+			pendingAnnouncement = nil
+			progress.removeAll()
 			if state == .thinking { goIdle() }
 			guard !tasks.isEmpty else { return }
 			tasks.removeAll()
@@ -823,6 +851,7 @@ final class Controller {
 			hud.error(title: "Tasks stopped", detail: "Bol's brain restarted, so they didn't finish.")
 		case .tool(let name, let summary, nil):
 			activity = HUD.describe(tool: name, summary: summary).label
+			progress.note(tool: name, id: ProgressTracker.conversationId)
 			onStateChange?()
 			if state == .thinking { hud.activity(tool: name, summary: summary) }
 		case .screen(let reason, nil):
@@ -830,15 +859,20 @@ final class Controller {
 			onStateChange?()
 			if state == .thinking { hud.looking(reason: reason) } else { showUsingComputer() }
 		case .result(let text, let isError, nil, let isDelegated):
+			answeredSeq = requestSeq
+			pendingAnnouncement = nil  // the reply says more than "I'm on it"
 			// A reply doesn't end the work: queued requests may follow. The brain's `idle` does.
 			switch brainTask {
 			case .cancelled: return  // stopped by the user; drop what was already on its way
 			case .working, .idle: break
 			}
 			if isError { brainTask = .idle }  // a failed session reports nothing further
+			progress.end(id: ProgressTracker.conversationId)
 			Log.info(message: "reply\(isError ? " (error)" : "")\(isDelegated ? " (handed to a task)" : ""): \(text)")
 			if !isThreadShown, isDelegated, !isError {
-				return  // "On it" was already shown; the task reports when it's done
+				// What Bol started, in its own words; the task reports when it's done.
+				announce(text: SpeechText.cleaned(text: text).isEmpty ? "On it." : text)
+				return
 			}
 			if case .listening = state {
 				// You're talking or dictating: it waits until you're done.
@@ -874,7 +908,11 @@ final class Controller {
 	}
 
 	private func showDeferredBackground() {
-		guard state == .idle, listening == nil, !deferredBackground.isEmpty else { return }
+		guard state == .idle, listening == nil else { return }
+		guard !deferredBackground.isEmpty else {
+			sayAnnouncement()
+			return
+		}
 		switch deferredBackground.removeFirst() {
 		case .result(let prompt, let text, let isError):
 			if isError {
@@ -899,6 +937,69 @@ final class Controller {
 					self?.showDeferredBackground()
 				}
 			}
+		}
+	}
+
+	// MARK: Spoken updates
+
+	/// Says that work has started, now or as soon as Bol is free.
+	private func announce(text: String) {
+		pendingAnnouncement = (text, Date())
+		if state == .idle { showDeferredBackground() }
+	}
+
+	private func sayAnnouncement() {
+		guard let pending = pendingAnnouncement else { return }
+		pendingAnnouncement = nil
+		guard Date().timeIntervalSince(pending.at) < Constants.announcementExpirySeconds else { return }
+		say(update: pending.text, about: lastPrompt)
+	}
+
+	/// Claude hasn't answered or handed the request on yet: say it was heard, rather than stay quiet.
+	private func acknowledgeIfSlow(seq: Int) {
+		DispatchQueue.main.asyncAfter(deadline: .now() + Constants.acknowledgeSeconds) { [weak self] in
+			guard let self, self.requestSeq == seq, self.brainTask == .working, !self.isThreadShown,
+				self.hasUnansweredRequest
+			else { return }
+			self.announce(text: "I'm on it.")
+		}
+	}
+
+	/// The latest request has had no reply of any kind yet.
+	private var hasUnansweredRequest: Bool { answeredSeq < requestSeq }
+
+	/// Starts following a piece of work, for updates while it runs.
+	private func follow(id: String, name: String?) {
+		progress.begin(id: id, name: name, now: Date())
+		guard progressTimer == nil else { return }
+		progressTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+			self?.sayProgress()
+		}
+	}
+
+	/// Says how running work is going, if there's something to say and nobody is talking.
+	private func sayProgress() {
+		guard !progress.isEmpty else {
+			progressTimer?.invalidate()
+			progressTimer = nil
+			return
+		}
+		guard config.isProgressSpoken, state == .idle, listening == nil, deferredBackground.isEmpty,
+			pendingAnnouncement == nil,
+			!isPlayingSample, !(hud.model.isVisible && hud.model.phase == .replied),
+			let update = progress.next(now: Date(), checkInSeconds: config.progressCheckInSeconds)
+		else { return }
+		say(update: update.text, about: update.name ?? lastPrompt)
+	}
+
+	/// An update isn't a reply: no follow-up listening after it. In silent mode it's only shown.
+	private func say(update text: String, about prompt: String) {
+		if config.isSilentMode {
+			hud.notice(
+				title: "Update", detail: SpeechText.cleaned(text: text), icon: "hourglass",
+				hideAfter: readingSeconds(text: text))
+		} else {
+			speak(text: text, then: nil, prompt: prompt)
 		}
 	}
 
@@ -999,16 +1100,18 @@ final class Controller {
 
 	// MARK: Speaking
 
-	private func speak(text: String, then requested: ListenMode?) {
+	/// `prompt` is what it answers, when that isn't your latest request.
+	private func speak(text: String, then requested: ListenMode?, prompt: String? = nil) {
 		// No mic connected: listening for a follow-up would only replace the reply with an error.
 		let next = requested == .followUp && !AudioCapture.hasInputDevice ? nil : requested
 		stopSpeaking()
-		let current = Speech()
+		let prompt = prompt ?? lastPrompt
+		let current = Speech(prompt: prompt)
 		speech = current
 		state = .speaking(then: next)
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
-		hud.speaking(reply: lastReplyText, prompt: lastPrompt)
+		hud.speaking(reply: lastReplyText, prompt: prompt)
 		speaker.speak(text: text, config: config) { [weak self, weak current] in
 			guard let self, let current, current === self.speech else { return }
 			self.stopSpeaking()
@@ -1016,7 +1119,7 @@ final class Controller {
 				self.beginListening(mode: next)
 			} else {
 				let linger = self.readingSeconds(text: self.lastReply)
-				self.hud.replied(reply: self.lastReplyText, prompt: self.lastPrompt, hideAfter: linger)
+				self.hud.replied(reply: self.lastReplyText, prompt: prompt, hideAfter: linger)
 				self.goIdle(lingerSeconds: linger)
 			}
 		}

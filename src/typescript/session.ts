@@ -22,6 +22,7 @@ import {
 import { answerElicitation, signIn } from './mcp-sign-in'
 import {
 	loadTaskRecords,
+	makeProgressTool,
 	makeThreadTools,
 	recordTask,
 	taskPrompt,
@@ -139,8 +140,11 @@ class Conversation {
 		this.taskName = taskName
 		this.bolTools = makeBolTools({
 			onScreen: ({ reason }) => this.emit({ type: 'screen', reason }),
-			// Only the thread starts tasks; a task does its own work.
-			extraTools: taskName == null ? makeThreadTools({ handlers: threadHandlers }) : [],
+			// Only the thread starts tasks; a task does its own work, and says how it's going.
+			extraTools:
+				taskName == null
+					? makeThreadTools({ handlers: threadHandlers })
+					: [makeProgressTool({ onProgress: ({ text }) => this.reportProgress({ text }) })],
 		})
 	}
 
@@ -542,6 +546,13 @@ class Conversation {
 		return signIn({ query: this.query, server })
 	}
 
+	private reportProgress({ text }: { text: string }) {
+		const task = this.job == null ? undefined : tasks.get(this.job)
+		if (task == null || task.conversation !== this) return // stopped meanwhile
+		task.progress = text
+		this.emit({ type: 'progress', text })
+	}
+
 	emit(event: Record<string, unknown>) {
 		emit(this.job == null ? event : { ...event, job: this.job })
 	}
@@ -601,6 +612,8 @@ type Task = {
 	status: TaskStatus
 	/** Its latest result, for list_tasks. */
 	result: string
+	/** What it last reported while running, for list_tasks. */
+	progress: string
 }
 const tasks = new Map<string, Task>()
 
@@ -616,6 +629,7 @@ export async function loadTasks() {
 			conversation: null,
 			status: 'done',
 			result: '',
+			progress: '',
 		})
 	}
 }
@@ -680,6 +694,7 @@ function sendToTask({ task, text }: { task: Task; text: string }) {
 		})
 	}
 	task.status = 'running'
+	task.progress = ''
 	task.conversation.say({ text, context: [], seq: 0 })
 	taskEvent({ task })
 }
@@ -698,6 +713,7 @@ const threadHandlers: ThreadHandlers = {
 			conversation: null,
 			status: 'running',
 			result: '',
+			progress: '',
 		}
 		tasks.set(task.id, task)
 		sendToTask({ task, text: brief })
@@ -716,9 +732,10 @@ const threadHandlers: ThreadHandlers = {
 		const own = [...tasks.values()].filter((task) => task.threadId === threadId)
 		if (own.length === 0) return 'No tasks in this conversation yet.'
 		return own
-			.map(
-				(task) => `- ${task.name}: ${task.status}${task.result === '' ? '' : `. ${task.result.slice(0, 200)}`}`,
-			)
+			.map((task) => {
+				const detail = task.status === 'running' && task.progress !== '' ? task.progress : task.result
+				return `- ${task.name}: ${task.status}${detail === '' ? '' : `. ${detail.slice(0, 200)}`}`
+			})
 			.join('\n')
 	},
 	async stop({ name }) {

@@ -6,6 +6,7 @@
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
 //                    | {type:"result", text, isError, isInterrupted?, isDelegated?}
+//                    | {type:"progress", job, text}: a running task has something to tell the user
 //                    | {type:"screen", reason} | {type:"log", msg}
 //                    | {type:"idle", seq} | {type:"control", id, action}
 //                    | {type:"mcpStatus", servers: [{name, status, error, source, tools}], problems: [{name, error}]}

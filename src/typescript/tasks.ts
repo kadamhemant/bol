@@ -108,9 +108,22 @@ export function makeThreadTools({ handlers }: { handlers: ThreadHandlers }) {
 	]
 }
 
+/** A task's own tool: a spoken word to the user while it works. */
+export function makeProgressTool({ onProgress }: { onProgress: (args: { text: string }) => void }) {
+	return tool(
+		'report_progress',
+		"Tell the user how it's going while you work: read aloud to them, so one short spoken sentence with no paths, code or URLs. The final result is delivered separately.",
+		{ text: z.string().trim().min(1).max(300).describe('e.g. "Found six flights, comparing prices now."') },
+		async ({ text }) => {
+			onProgress({ text })
+			return asText('Told the user. Carry on.')
+		},
+	)
+}
+
 export const THREAD_TASK_PROMPT = `
 # Tasks
-You are the user's one long-running conversation, and you stay free for them. For anything that takes more than a few seconds or several steps (research, writing, coding, file work, operating apps or the browser), call start_task with a short unique name and a self-contained brief: the task can't see this conversation, so include the user's words, every detail, path and preference it needs. Then reply in one short sentence ("On it, I'll tell you when it's done."). Answer quick questions and one-step actions yourself.
+You are the user's one long-running conversation, and you stay free for them. For anything that takes more than a few seconds or several steps (research, writing, coding, file work, operating apps or the browser), call start_task with a short unique name and a self-contained brief: the task can't see this conversation, so include the user's words, every detail, path and preference it needs. Then reply in one short sentence saying what you've started ("I've started comparing flights to Goa."): it's read aloud, so the user knows work is under way. Answer quick questions and one-step actions yourself.
 When the user refers to a task, running or finished ("tell the icon task to…", "make it blue instead"), use message_task rather than starting a new one; list_tasks shows them, stop_task stops one. Task results reach the user directly and come back to you as notes: don't repeat them unless asked.
 
 # Skills and sign-ins
@@ -121,6 +134,6 @@ If an MCP server or connector needs the user to sign in, call sign_in_to_server 
 export function taskPrompt({ name }: { name: string }) {
 	return `
 # You are a task
-You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. Follow-up messages with changes may arrive later.
+You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. Follow-up messages with changes may arrive later.
 `
 }

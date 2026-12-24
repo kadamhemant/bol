@@ -7,6 +7,8 @@ final class BrainBridge {
 	enum Event {
 		case ready
 		case tool(name: String, summary: String, job: String?)
+		/// A running task has something to tell the user before it's done.
+		case progress(text: String, job: String)
 		/// `isDelegated`: the thread's turn only handed the request to a task, so the reply is an acknowledgement.
 		case result(text: String, isError: Bool, job: String?, isDelegated: Bool)
 		/// The turn stopped by an interrupt has ended; it carries no answer.
@@ -253,6 +255,7 @@ final class BrainBridge {
 	private enum Message: Decodable {
 		case ready
 		case tool(name: String, summary: String, job: String?)
+		case progress(text: String, job: String)
 		case text(String)
 		case result(text: String, isError: Bool, job: String?, isDelegated: Bool)
 		case interrupted
@@ -267,7 +270,7 @@ final class BrainBridge {
 		case log(String)
 
 		private enum Kind: String, Decodable {
-			case ready, tool, text, result, idle, control, mcpStatus, screen, task, skills, mcpSignIn,
+			case ready, tool, progress, text, result, idle, control, mcpStatus, screen, task, skills, mcpSignIn,
 				mcpSignInDone, log
 		}
 		private enum Key: String, CodingKey {
@@ -286,6 +289,9 @@ final class BrainBridge {
 					name: try c.decode(String.self, forKey: .name),
 					summary: try c.decode(String.self, forKey: .summary),
 					job: job)
+			case .progress:
+				self = .progress(
+					text: try c.decode(String.self, forKey: .text), job: try c.decode(String.self, forKey: .job))
 			case .text: self = .text(try c.decode(String.self, forKey: .text))
 			case .result where try c.decodeIfPresent(Bool.self, forKey: .isInterrupted) == true:
 				self = .interrupted
@@ -348,6 +354,7 @@ final class BrainBridge {
 			restartCount = 0
 			onEvent?(.ready)
 		case .tool(let name, let summary, let job): onEvent?(.tool(name: name, summary: summary, job: job))
+		case .progress(let text, let job): onEvent?(.progress(text: text, job: job))
 		case .text: break  // interim narration; only the final result is spoken
 		case .result(let text, let isError, let job, let isDelegated):
 			onEvent?(.result(text: text, isError: isError, job: job, isDelegated: isDelegated))
