@@ -40,6 +40,15 @@ import Testing
 		#expect(config.speechToText.openai.language == nil)
 	}
 
+	@Test func offersOpus56AndKeepsASavedOpus55() throws {
+		#expect(Config().claudeModel.rawValue == "claude-opus-5-6")
+		let saved = try Config.decoded(data: Data(#"{"claudeModel": "claude-opus-5-5"}"#.utf8))
+		#expect(saved.claudeModel == .opus55)
+		let picked = try Config.decoded(data: Data(#"{"claudeModel": "claude-opus-5-6"}"#.utf8))
+		#expect(picked.claudeModel == .opus)
+		#expect(Format.model(id: "claude-opus-5-6") == "Opus 5.6")
+	}
+
 	@Test func fillsMissingKeysWithDefaults() throws {
 		let config = try Config.decoded(
 			data: Data(#"{"isSilentMode": true, "textToSpeech": {"provider": "system"}}"#.utf8))

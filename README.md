@@ -23,7 +23,7 @@ macOS 13+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 
 - **Talk:** ⌘J, speak, Enter to send, Esc to stop. Replies are spoken (macOS, OpenAI or Noiz AI voices).
 - **Work:** every Claude Code tool, MCP servers, Claude in Chrome, and its own computer use.
-- **Models:** Claude Opus 5.5 or Fable 5.2 only, never below medium effort.
+- **Models:** Claude Opus 5.6, Opus 5.5 or Fable 5.2 only, never below medium effort.
 - **Tasks:** long jobs run in the background; Bol comes back when they're done.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
