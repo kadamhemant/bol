@@ -1,0 +1,51 @@
+# Tests Bol and builds the app on a Mac. The app is signed ad-hoc, not a release: release.sh makes those.
+name: Build
+
+on:
+  push:
+    branches: [master, "claude/**"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: build-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  BUN_VERSION: 1.4.5
+
+jobs:
+  test:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: npm install --global "bun@$BUN_VERSION"
+      - run: bun install --frozen-lockfile
+      - run: ./test.sh
+
+  app:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          persist-credentials: false
+      - run: npm install --global "bun@$BUN_VERSION"
+      - name: Build Bol.app (Apple silicon and Intel)
+        run: |
+          export BOL_VERSION="$(jq -r .version website/public/latest.json)"
+          export BOL_BUILD="$(jq -r .build website/public/latest.json)"
+          BOL_UNIVERSAL=1 ./build.sh
+          codesign --verify --deep --strict build/Bol.app
+          ditto -c -k --keepParent build/Bol.app Bol.zip
+      - uses: actions/upload-artifact@v6
+        with:
+          name: Bol
+          path: Bol.zip
+          retention-days: 14
