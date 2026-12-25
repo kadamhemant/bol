@@ -6,7 +6,7 @@
 //                    | {type:"mcpSignIn", name}
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
-//                    | {type:"result", text, isError, seq, isInterrupted?, isDelegated?, delegatedJobs?}
+//                    | {type:"result", text, isError, seq, notificationSeq?, isInterrupted?, isDelegated?, delegatedJobs?}
 //                    | {type:"progress", job, text}: a running task has something to tell the user
 //                    | {type:"screen", reason} | {type:"log", msg}
 //                    | {type:"idle", seq} | {type:"control", id, action, job, threadId, seq} | {type:"cancelControl", job?}
@@ -20,6 +20,8 @@
 // {type:"controlResult", id, text, isError, images} on stdin, `images` being JPEG paths to attach.
 // A missing/null job identifies the foreground. cancelControl retires all preceding controls for
 // that owner. A foreground result or control carries its request sequence to fence late events.
+// A standalone command result has notificationSeq (latest request seen, for Stop). Its seq
+// precedes any waiting requests. It answers none of them and never ends the working state.
 // tool, text, result and screen carry `job` (the task id) when they come from a task.
 // `isDelegated`: the reply acknowledges a handoff. delegatedJobs identifies the tasks it concerns.
 // `idle` means the thread has nothing left to do (queued requests included); `seq` is the

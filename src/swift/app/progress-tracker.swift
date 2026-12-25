@@ -46,21 +46,22 @@ struct ProgressTracker {
 	}
 
 	/// The next thing to say, if it's time to say something; it then counts as said.
-	mutating func next(now: Date, checkInSeconds: TimeInterval) -> (name: String?, text: String)? {
+	mutating func next(now: Date, checkInSeconds: TimeInterval) -> (id: String, name: String?, text: String)? {
 		guard now.timeIntervalSince(lastSpokenAt) >= Self.minimumGapSeconds else { return nil }
 		if let i = works.firstIndex(where: { $0.milestone != nil }), let milestone = works[i].milestone {
 			works[i].milestone = nil
 			spoke(index: i, now: now)
 			// With several tasks running, say which one is talking.
-			guard works.count > 1, let name = works[i].name else { return (works[i].name, milestone) }
-			return (name, "\(name): \(milestone)")
+			let work = works[i]
+			guard works.count > 1, let name = work.name else { return (work.id, work.name, milestone) }
+			return (work.id, name, "\(name): \(milestone)")
 		}
 		let due = works.indices.filter { now.timeIntervalSince(works[$0].lastSpokenAt) >= checkInSeconds }
 		guard let i = due.min(by: { works[$0].lastSpokenAt < works[$1].lastSpokenAt }) else { return nil }
 		spoke(index: i, now: now)
 		let work = works[i]
 		let subject = work.name ?? "your request"
-		return (work.name, "Still working on \(subject)\(work.activity.map { ", \($0) now" } ?? "").")
+		return (work.id, work.name, "Still working on \(subject)\(work.activity.map { ", \($0) now" } ?? "").")
 	}
 
 	private mutating func spoke(index: Int, now: Date) {

@@ -10,6 +10,7 @@ const records: TaskRecord[] = []
 const queries: FakeQuery[] = []
 type Options = {
 	resume?: string
+	settings: Record<string, unknown>
 	mcpServers: { bol: { tools: ReturnType<typeof tool<any>>[] } }
 }
 
@@ -112,11 +113,11 @@ mock.module('../../src/typescript/protocol', () => ({
 }))
 mock.module('../../src/typescript/constants', () => ({
 	CLAUDE_BINARY: '',
-	CLAUDE_SETTINGS_FILE: '',
 	BOL_PROMPT: '',
 	SAFETY_PROMPT: '',
 	IS_CHROME_ENABLED: false,
-	IS_CODEX_ENABLED: false,
+	IS_CODEX_ENABLED: true,
+	MEMORY_DIR: 'test-memory',
 	IDLE_CONVERSATION_MS: 86_400_000,
 	EFFORT: 'medium',
 	RESERVED_MCP_NAMES: ['bol'],
@@ -125,6 +126,10 @@ mock.module('../../src/typescript/constants', () => ({
 	MCP_FILE: '',
 	PROMPT_FILE: '',
 	SCREEN_MODE: 'auto',
+}))
+let claudeSettings: Record<string, unknown> = {}
+mock.module('../../src/typescript/claude-settings', () => ({
+	loadClaudeSettings: async () => claudeSettings,
 }))
 const tasks = await import('../../src/typescript/tasks')
 mock.module('../../src/typescript/tasks', () => ({
@@ -146,11 +151,95 @@ async function fresh() {
 
 afterEach(() => {
 	brain.closeSession()
+	claudeSettings = {}
 	jest.useRealTimers()
 	setSystemTime()
 	queries.length = 0
 	events.length = 0
 	records.length = 0
+})
+
+test('each new query reloads Bol settings and keeps its memory directory, including after Stop', async () => {
+	claudeSettings = { deniedMcpServers: ['first'], autoMemoryEnabled: false }
+	const q = await fresh()
+	await q.init('settings')
+	expect(q.options.settings).toEqual({
+		deniedMcpServers: ['first'],
+		autoMemoryEnabled: true,
+		autoMemoryDirectory: 'test-memory',
+	})
+	brain.say({ text: 'ask', seq: 1 })
+	claudeSettings = { enabledPlugins: { example: false } }
+	await q.call('start_task', { name: 'settings', brief: 'work' })
+	const task = await nextQuery()
+	expect(task.options.settings).toMatchObject(claudeSettings)
+	expect(task.options.mcpServers.bol.tools.map((t) => t.name)).toContain('ask_codex')
+	brain.interruptSession()
+	claudeSettings = { skillOverrides: { example: 'off' }, autoMemoryDirectory: 'other' }
+	brain.say({ text: 'again', seq: 2 })
+	const resumed = await nextQuery()
+	expect(resumed.options.resume).toBe('settings')
+	expect(resumed.options.settings).toEqual({
+		skillOverrides: { example: 'off' },
+		autoMemoryEnabled: true,
+		autoMemoryDirectory: 'test-memory',
+	})
+	expect((await resumed.read()).text).toBe('again')
+})
+
+test('New Conversation retires foreground input but leaves task controls and progress live until shutdown', async () => {
+	const q = await fresh()
+	await q.init('before-reset')
+	brain.say({ text: 'old', seq: 1 })
+	brain.say({ text: 'queued', seq: 2 })
+	await q.read()
+	await q.read()
+	await q.call('start_task', { name: 'continuing', brief: 'work' })
+	const task = await nextQuery()
+	const pending = task.call('hold_key', { text: 'shift', duration: 10 })
+	const old = q.call('wait')
+	brain.interruptSession()
+	const next = await fresh()
+	expect(q.drainBeforeExit()).toEqual([])
+	expect(await old).toContain('Stopped')
+	expect(next.options.resume).toBeUndefined()
+	expect(task.isClosed).toBeFalse()
+	await task.call('report_progress', { text: 'Still working.' })
+	const job = events.find((e) => e.type === 'task')!.job
+	expect(events.at(-1)).toMatchObject({ type: 'progress', job, text: 'Still working.' })
+	brain.say({ text: 'new', seq: 3 })
+	expect((await next.read()).text).toBe('new')
+	const current = next.call('wait')
+	brain.closeSession()
+	expect(await Promise.all([pending, current])).toEqual(['Stopped by the user.', 'Stopped by the user.'])
+	expect(task.interruptOptions).toEqual({ cancelQueued: true })
+	expect(next.interruptOptions).toEqual({ cancelQueued: true })
+	await task.call('report_progress', { text: 'Too late.' })
+	expect(events.some((e) => e.text === 'Too late.')).toBeFalse()
+})
+
+test('a task retry accepts controls and progress only from its replacement query', async () => {
+	const q = await fresh()
+	await q.init('retry-owner')
+	await q.call('start_task', { name: 'refresh', brief: 'work' })
+	const task = await nextQuery()
+	await task.init('retry-task')
+	const old = task.call('wait')
+	claudeSettings = { deniedMcpServers: ['after-retry'] }
+	await task.result('Failed to authenticate', { is_error: true })
+	const retry = await nextQuery()
+	expect(retry.options.resume).toBe('retry-task')
+	expect(retry.options.settings).toMatchObject(claudeSettings)
+	expect(await old).toContain('Stopped')
+	expect(await task.call('key', { text: 'return' })).toContain('Stopped')
+	await task.call('report_progress', { text: 'stale' })
+	await retry.call('report_progress', { text: 'current' })
+	expect(events.filter((e) => e.type === 'progress').map((e) => e.text)).toEqual(['current'])
+	const pending = retry.call('wait')
+	expect(events.filter((e) => e.type === 'control')).toHaveLength(2)
+	await q.call('stop_task', { name: 'refresh' })
+	expect(await pending).toContain('Stopped')
+	expect(retry.interruptOptions).toEqual({ cancelQueued: true })
 })
 
 test('stop after the first answer retires queued inputs and a late receipt cannot interrupt the next request', async () => {
@@ -457,6 +546,50 @@ for (const ending of ['stop', 'connection failure', 'switch']) {
 
 const notification = { origin: { kind: 'task-notification' } }
 
+test('a login refresh with only a held task reply still gives the replacement process input', async () => {
+	const q = await fresh()
+	await q.call('start_task', { name: 'solo', brief: 'build' })
+	const task = await nextQuery()
+	await task.init('solo-session')
+	const request = await task.read()
+	await task.background(1)
+	await task.result('building')
+	await task.background(0)
+	await task.result('Failed to authenticate', { ...notification, is_error: true })
+	const retry = await nextQuery()
+	expect(await retry.read()).toEqual(request)
+	await retry.result('Build passed')
+	expect(retry.isClosed).toBeTrue()
+	expect(events.filter((e) => e.type === 'result').map((e) => e.text)).toEqual(['Build passed'])
+})
+
+test('login refresh replays held and folded task inputs once, before the waiting follow-up', async () => {
+	const q = await fresh()
+	await q.call('start_task', { name: 'compile', brief: 'build' })
+	const task = await nextQuery()
+	await task.init('compile-session')
+	await task.background(1)
+	await q.call('message_task', { name: 'compile', text: 'and test' })
+	const first = await task.read()
+	const second = await task.read()
+	await task.result('working')
+	await task.state('idle')
+	await task.background(0)
+	await q.call('message_task', { name: 'compile', text: 'summarize' })
+	const third = await task.read()
+	await task.result('Failed to authenticate', { ...notification, is_error: true })
+	const retry = await nextQuery()
+	expect(retry.options.resume).toBe('compile-session')
+	expect(await retry.read()).toEqual(first)
+	expect(await retry.read()).toEqual(second)
+	expect(await retry.read()).toEqual(third)
+	await retry.result('passed', { user_message_uuids: [first.uuid, second.uuid, third.uuid] })
+	expect(retry.isClosed).toBeTrue()
+	expect(events.at(-1)).toMatchObject({ type: 'task', status: 'done' })
+	brain.say({ text: 'notes', seq: 1 })
+	expect((await q.read()).text).toContain('Last request: "build\nand test\nsummarize". Result: passed')
+})
+
 test('a command notification does not answer a queued user request unless its UUID matches', async () => {
 	const q = await fresh()
 	await q.state('running')
@@ -464,10 +597,67 @@ test('a command notification does not answer a queued user request unless its UU
 	const { uuid } = await q.read()
 	await q.result('command ended', { ...notification, user_message_uuid: 'another' })
 	await q.state('idle')
-	expect(events.filter((e) => e.type === 'idle' || e.type === 'result')).toHaveLength(0)
+	expect(events.filter((e) => e.type === 'idle' || e.type === 'result')).toEqual([
+		{ type: 'result', text: 'command ended', seq: 0, notificationSeq: 1, isError: false },
+	])
 	await q.result('answered', { ...notification, user_message_uuids: [uuid] })
+	expect(events.at(-1)).toMatchObject({ type: 'result', seq: 1, text: 'answered' })
 	await q.state('idle')
 	expect(events.at(-1)).toEqual({ type: 'idle', seq: 1 })
+})
+
+test('a command outcome precedes every queued turn and leaves no delegation on the next answer', async () => {
+	const q = await fresh()
+	await q.call('start_task', { name: 'other work', brief: 'work' })
+	await nextQuery()
+	brain.say({ text: 'one', seq: 4 })
+	brain.say({ text: 'two', seq: 5 })
+	await q.result('Build passed', notification)
+	await q.result('first answer')
+	await q.result('second answer')
+	expect(events.filter((e) => e.type === 'result' || e.type === 'idle')).toEqual([
+		{ type: 'result', text: 'Build passed', seq: 3, notificationSeq: 5, isError: false },
+		{ type: 'result', text: 'first answer', seq: 4, isError: false },
+		{ type: 'result', text: 'second answer', seq: 5, isError: false },
+		{ type: 'idle', seq: 5 },
+	])
+})
+
+test('a notification during idle compaction neither ends compaction nor releases a waiting input early', async () => {
+	const q = await fresh()
+	brain.say({ text: 'large request', seq: 1 })
+	await q.read()
+	await q.send({ type: 'assistant', message: { content: [], usage: { input_tokens: 90_000 } } })
+	jest.useFakeTimers()
+	await q.result('done')
+	jest.advanceTimersByTime(54 * 60_000)
+	expect((await q.read()).text).toBe('/compact')
+	brain.say({ text: 'after compaction', seq: 2 })
+	await q.result('command ended', notification)
+	expect(events.at(-1)).toMatchObject({ type: 'result', text: 'command ended', seq: 1, notificationSeq: 2 })
+	await q.result('compacted')
+	expect((await q.read()).text).toBe('after compaction')
+	await q.result('answer')
+	expect(events.filter((e) => e.type === 'result').map((e) => e.text)).toEqual(['done', 'command ended', 'answer'])
+	expect(events.at(-1)).toEqual({ type: 'idle', seq: 2 })
+})
+
+test('a standalone task notification reaches the user and its thread without claiming a pending brief', async () => {
+	const q = await fresh()
+	await q.call('start_task', { name: 'notify', brief: 'next step' })
+	const task = await nextQuery()
+	const job = events.find((e) => e.type === 'task')!.job
+	await task.result('Build passed', notification)
+	await task.state('idle')
+	expect(events.at(-1)).toMatchObject({ type: 'result', job, text: 'Build passed' })
+	expect(task.isClosed).toBeFalse()
+	await task.result('next answer')
+	expect(task.isClosed).toBeTrue()
+	brain.say({ text: 'notes', seq: 1 })
+	const { text } = await q.read()
+	expect(text).toContain('Result: Build passed')
+	expect(text).not.toContain('Last request: "next step". Result: Build passed')
+	expect(text).toContain('Last request: "next step". Result: next answer')
 })
 
 test('a task notification can finish a held result without answering the follow-up', async () => {
@@ -575,6 +765,40 @@ test('task acknowledgements identify their jobs and cannot announce a job after 
 	expect(events.at(-1)).toEqual({ type: 'idle', seq: 2 })
 })
 
+test('Claude stopping its own handoff leaves the rest of the reply intact', async () => {
+	const q = await fresh()
+	brain.say({ text: 'save, stop, and what is two plus two?', seq: 1 })
+	await q.send({
+		type: 'assistant',
+		message: { content: [{ type: 'tool_use', name: 'mcp__bol__start_task' }] },
+	})
+	await q.call('start_task', { name: 'report', brief: 'save' })
+	const task = await nextQuery()
+	await q.call('stop_task', { name: 'report' })
+	expect(task.isClosed).toBeTrue()
+	await q.result('Four.')
+	expect(events.filter((e) => e.type === 'result')).toEqual([
+		{ type: 'result', text: 'Four.', seq: 1, isError: false },
+	])
+})
+
+test('menu Stop preserves a reply for a second delegated job', async () => {
+	const q = await fresh()
+	brain.say({ text: 'both', seq: 1 })
+	for (const name of ['left', 'right']) {
+		await q.call('start_task', { name, brief: 'work' })
+		await nextQuery()
+	}
+	const jobs = events.filter((e) => e.type === 'task').map((e) => String(e.job))
+	brain.stopTasks({ jobs: [jobs[0]!] })
+	await q.result('Started both.')
+	expect(events.find((e) => e.type === 'result')).toMatchObject({
+		text: 'Started both.',
+		isDelegated: true,
+		delegatedJobs: [jobs[1]],
+	})
+})
+
 test('deleting the active thread discards notes reserved by an unanswered request', async () => {
 	const q = await fresh()
 	await q.init('deleted')
@@ -626,4 +850,18 @@ test('a held reply timeout does not close a running follow-up on a legacy CLI', 
 	expect(task.isClosed).toBeTrue()
 	brain.say({ text: 'notes', seq: 1 })
 	expect((await q.read()).text).toContain('Last request: "two". Result: second')
+})
+
+test('a message this SDK does not declare is ignored, and the request is still answered', async () => {
+	const q = await fresh()
+	await q.init('unknown-message')
+	brain.say({ text: 'ask', seq: 1 })
+	await q.read()
+	await q.send({ type: 'command_lifecycle', command_uuid: 'x', state: 'queued' })
+	await q.send({ type: 'added_in_a_later_claude_code' })
+	await q.result('answer')
+	expect(q.isClosed).toBeFalse()
+	expect(events.filter((e) => e.type === 'result')).toEqual([
+		expect.objectContaining({ text: 'answer', isError: false, seq: 1 }),
+	])
 })

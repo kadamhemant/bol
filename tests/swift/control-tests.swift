@@ -239,6 +239,115 @@ extension ControlCancellationTests {
 }
 
 extension ControlStopTests {
+	@Test func commandResultsRespectStopWithoutAnsweringOrReplacingTheWaitingRequest() {
+		let bridge = BrainBridge(config: Config())
+		var deferred = Controller.DeferredSpeech()
+		deferred.announcement = ("I'm on it.", Date(), [])
+		var stops = ControlStops()
+		stops.throughSeq = 4
+		bridge.onEvent = { event in
+			guard case .commandResult(let command) = event else {
+				Issue.record("A command result was treated as an answer")
+				return
+			}
+			deferred.enqueue(command: command, stops: stops)
+		}
+		let messages = """
+			{"type":"result","seq":3,"notificationSeq":4,"text":"stopped","isError":false}
+			{"type":"result","seq":4,"notificationSeq":5,"text":"Build passed","isError":false}
+
+			"""
+		bridge.consume(data: Data(messages.utf8))
+		#expect(deferred.announcement?.text == "I'm on it.")
+		#expect(deferred.results.count == 1)
+		#expect(deferred.nextResult(state: .thinking, isTranscribing: false) == nil)
+		#expect(deferred.nextResult(state: .idle, isTranscribing: true) == nil)
+		guard case .result(_, let text, _, _, _)? = deferred.nextResult(state: .idle, isTranscribing: false) else {
+			Issue.record("Missing command result")
+			return
+		}
+		#expect(text == "Build passed")
+		#expect(deferred.results.isEmpty)
+	}
+
+	@Test func dismissingListeningKeepsTheFinishedAnswerForDelivery() {
+		var deferred = Controller.DeferredSpeech()
+		deferred.results = [.result(prompt: "question", text: "answer", isError: false, jobs: [])]
+		for mode in [Controller.ListenMode.manual, .followUp, .dictation(app: "Notes")] {
+			let state = Controller.State.listening(mode)
+			#expect(state.dismissal == .cancelListening)
+			#expect(deferred.nextResult(state: state, isTranscribing: false) == nil)
+		}
+		#expect(Controller.State.thinking.dismissal == .stop)
+		#expect(deferred.nextResult(state: .idle, isTranscribing: false) != nil)
+	}
+
+	@Test func dismissingListeningStopsWorkInProgressButKeepsWaitingAnswers() {
+		for mode in [Controller.ListenMode.manual, .followUp] {
+			#expect(mode.shouldStopWorkOnCancel(isWorking: true))
+			#expect(!mode.shouldStopWorkOnCancel(isWorking: false))
+		}
+		#expect(!Controller.ListenMode.dictation(app: "Notes").shouldStopWorkOnCancel(isWorking: true))
+		var deferred = Controller.DeferredSpeech()
+		deferred.results = [.result(prompt: "question", text: "answer", isError: false, jobs: [])]
+		deferred.announcement = ("I'm on it.", Date(), [])
+		deferred.discardForeground(isKeepingAnswers: true)
+		#expect(deferred.announcement == nil)
+		#expect(deferred.results.count == 1)
+	}
+
+	@Test func stopPreservesOnlyADictationAlreadyBeingTranscribed() {
+		let dictation = Controller.ListenMode.dictation(app: "Notes")
+		#expect(!dictation.shouldAbortOnStop(isFinishing: true))
+		#expect(dictation.shouldAbortOnStop(isFinishing: false))
+		#expect(Controller.ListenMode.manual.shouldAbortOnStop(isFinishing: true))
+		#expect(Controller.ListenMode.followUp.shouldAbortOnStop(isFinishing: true))
+	}
+
+	@Test func partialStopsKeepSpeechUntilItsLastOwnerStops() {
+		let jobs: Set<String> = ["one", "two"]
+		let speech = Controller.Speech(prompt: "both", jobs: jobs)
+		#expect(!speech.concerns(jobs: ["one"]))
+		#expect(speech.concerns(jobs: jobs))
+		var deferred = Controller.DeferredSpeech()
+		deferred.results = [.result(prompt: "both", text: "answer", isError: false, jobs: jobs)]
+		deferred.announcement = ("Started both", Date(), jobs)
+		deferred.discard(jobs: ["one"])
+		#expect(deferred.results.count == 1)
+		#expect(deferred.announcement?.jobs == ["two"])
+		deferred.discard(jobs: ["two"])
+		#expect(deferred.isEmpty)
+	}
+
+	@Test func newConversationDiscardsOldRepliesButKeepsIndependentTaskSpeech() {
+		var deferred = Controller.DeferredSpeech()
+		deferred.results = [
+			.result(prompt: "old", text: "answer", isError: false, jobs: []),
+			.result(prompt: "old", text: "started", isError: false, jobs: ["one"]),
+			.result(prompt: "work", text: "done", isError: false, jobs: ["one"], isTask: true),
+		]
+		deferred.announcement = ("Working", Date(), ["one"])
+		deferred.discardForeground()
+		#expect(deferred.announcement == nil)
+		#expect(deferred.results.count == 1)
+		if case .result(_, let text, _, _, _)? = deferred.results.first {
+			#expect(text == "done")
+		}
+	}
+
+	@Test func stoppingSpokenProgressUsesTheJobEvenWhenNamesMatch() throws {
+		var progress = ProgressTracker()
+		for id in ["one", "two"] { progress.begin(id: id, name: "Review", now: Date()) }
+		progress.note(milestone: "Halfway through.", id: "two")
+		let next = progress.next(now: Date(), checkInSeconds: 60)
+		let update = try #require(next)
+		let speech = Controller.Speech(prompt: update.name ?? "", jobs: [update.id])
+		#expect(!speech.concerns(jobs: ["one"]))
+		#expect(speech.concerns(jobs: ["two"]))
+		#expect(speech.concerns(jobs: nil))
+		#expect(!Controller.Speech(prompt: "Review", jobs: []).concerns(jobs: ["two"]))
+	}
+
 	@Test func readyDropsOrphanedStopsButKeepsStopsSentToTheNewBrain() {
 		var stops = ControlStops()
 		stops.throughSeq = 5

@@ -38,7 +38,6 @@ import { loadClaudeSettings } from './claude-settings'
 import { loadCustomServers, type CustomServers } from './mcp-config'
 import { emit, log } from './protocol'
 import { makeBolTools } from './screen'
-import { exhaustiveGuard } from './utils'
 
 class InputQueue implements AsyncIterable<SDKUserMessage> {
 	private items: SDKUserMessage[] = []
@@ -80,9 +79,6 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
  */
 type Origin = { kind: 'fresh' } | { kind: 'continue'; sessionId: string } | { kind: 'reopen'; sessionId: string }
 
-/** Tools that hand the request to a task: the thread's reply after them is just "on it". */
-const TASK_HANDOFF_TOOLS = ['mcp__bol__start_task', 'mcp__bol__message_task']
-
 /** Mirrors every transcript to ~/.bol/threads and resumes from there. */
 const archive = makeThreadArchive()
 
@@ -113,6 +109,9 @@ function restoreNotes({ requests }: { requests: Request[] }) {
 
 type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; notes: Note[]; seq: number }
 
+/** Message kinds this SDK doesn't declare, each logged once. */
+const unknownMessageTypes = new Set<string>()
+
 /** One SDK query: the thread (`job` null), or a task (`job` is its task id). */
 class Conversation {
 	private input = new InputQueue()
@@ -138,8 +137,7 @@ class Conversation {
 	private closing = new AbortController()
 	/** Bol's own tools, kept so the server set can be replaced live without recreating them. */
 	private bolTools: ReturnType<typeof makeBolTools>
-	/** This turn handed work to a task, so its reply is only an acknowledgement. */
-	private hasDelegated = false
+	/** Successful handoffs this turn, excluding any the model itself stopped. */
 	readonly delegatedJobs = new Set<string>()
 	/** What the model has said since its last tool call this turn; together they are the answer. */
 	private answerParts: string[] = []
@@ -186,8 +184,12 @@ class Conversation {
 				this.taskName == null
 					? makeThreadTools({ handlers: threadHandlers, signal })
 					: [
-							makeProgressTool({ onProgress: ({ text }) => this.reportProgress({ text }) }),
-							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal: this.closing.signal })] : []),
+							makeProgressTool({
+								onProgress: ({ text }) => {
+									if (!signal.aborted) this.reportProgress({ text })
+								},
+							}),
+							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal })] : []),
 						],
 		})
 	}
@@ -296,6 +298,13 @@ class Conversation {
 		return { q, custom }
 	}
 
+	private logUnknownMessage({ message }: { message: { type?: unknown } }) {
+		const type = String(message.type)
+		if (type === 'command_lifecycle' || unknownMessageTypes.has(type)) return
+		unknownMessageTypes.add(type)
+		log({ msg: `ignoring unknown Claude Code message: ${type}` })
+	}
+
 	/** Runs until closed. Every event carries the conversation's job at the moment it's sent. */
 	async run({ origin }: { origin: Origin }) {
 		try {
@@ -372,8 +381,6 @@ class Conversation {
 							break
 						}
 						for (const block of m.message.content as any[]) {
-							if (block.type === 'tool_use' && TASK_HANDOFF_TOOLS.includes(block.name))
-								this.hasDelegated = true
 							if (block.type === 'tool_use')
 								this.answerParts = [] // what came before was narration
 							else if (
@@ -405,11 +412,7 @@ class Conversation {
 							log({
 								msg: `result ${m.subtype}${this.job == null ? '' : ` job=${this.job}`}`,
 							})
-						if (this.isIdleCompacting) {
-							if (m.origin?.kind === 'task-notification') {
-								this.answerParts = []
-								break
-							}
+						if (this.isIdleCompacting && m.origin?.kind !== 'task-notification') {
 							this.isIdleCompacting = false
 							for (const request of this.pending)
 								this.input.push({ text: request.input, uuid: request.uuid })
@@ -477,7 +480,10 @@ class Conversation {
 					case 'conversation_reset':
 						break
 					default:
-						exhaustiveGuard(m)
+						m satisfies never
+						// The user's Claude Code updates on its own and can send messages this SDK doesn't declare
+						// (command_lifecycle, once inputs carry a uuid). A new kind must not end the session.
+						this.logUnknownMessage({ message: m })
 				}
 			}
 			if (!this.isClosed) throw new Error('Claude session ended unexpectedly')
@@ -509,11 +515,13 @@ class Conversation {
 		this.input = new InputQueue()
 		this.hasStateEvents = false
 		this.isRunning = false
+		this.isIdleCompacting = false
 		this.lastResult = null
+		// These inputs already left pending, but their interim answer never reached the user.
+		if (this.heldResult != null) this.pending.unshift(...this.heldResult.answered)
 		this.heldResult = null
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.heldTimer = null
-		this.hasDelegated = false
 		this.delegatedJobs.clear()
 		this.answerParts = []
 		this.liveTaskCount = 0
@@ -650,7 +658,21 @@ class Conversation {
 		const index = this.pending.findLastIndex((r) => ids.includes(r.uuid) || r.uuid === result?.user_message_uuid)
 		const isNotification = result?.origin?.kind === 'task-notification' && index < 0
 		const held = this.heldResult
-		if (isNotification && held == null && this.pending.length > 0) return
+		if (isNotification && held == null) {
+			// A command outcome is real speech, but not a turn. Leave pending and the previous
+			// result's idle accounting alone. Fence Stop by the actual sequence, not the one
+			// just below the first waiting request (which could itself have been stopped).
+			this.delegatedJobs.clear()
+			const first = this.pending[0]
+			if (this.job == null) {
+				const seq = first == null ? this.seq : first.seq - 1
+				this.emit({ type: 'result', text, isError, seq, notificationSeq: this.seq })
+			} else {
+				this.emit({ type: 'result', text, isError, seq: this.seq })
+				taskFinished({ conversation: this, text, isError, request: null })
+			}
+			return
+		}
 
 		// A lost connection ends the whole queue. Older CLIs answer in order and may fold
 		// additional sends into a turn. Never fold a known queued send or a later follow-up.
@@ -688,18 +710,17 @@ class Conversation {
 		if (isError && this.job == null) restoreNotes({ requests: answered })
 		const seq = answered.at(-1)?.seq ?? this.seq
 		this.lastResult = { isError, seq, possiblyFolded }
-		const isDelegated = this.hasDelegated || this.delegatedJobs.size > 0
-		this.hasDelegated = false
-		const delegatedJobs = [...this.delegatedJobs]
+		const isDelegated = this.delegatedJobs.size > 0
+		const delegatedJobs = [...this.delegatedJobs].filter((id) => tasks.get(id)?.status !== 'stopped')
 		this.delegatedJobs.clear()
 		// Menu Stop can be acknowledged before the thread says it started the stopped job.
-		if (isError || !delegatedJobs.some((id) => tasks.get(id)?.status === 'stopped')) {
+		if (isError || !isDelegated || delegatedJobs.length > 0) {
 			this.emit({
 				type: 'result',
 				seq,
 				text,
 				isError,
-				...(isDelegated ? { isDelegated: true, delegatedJobs } : {}),
+				...(delegatedJobs.length > 0 ? { isDelegated: true, delegatedJobs } : {}),
 			})
 		}
 		if (this.job == null) {
@@ -821,7 +842,7 @@ function taskFinished({
 	conversation: Conversation
 	text: string
 	isError: boolean
-	request: string
+	request: string | null
 }) {
 	const task = conversation.job == null ? undefined : tasks.get(conversation.job)
 	if (task == null || task.conversation !== conversation) {
@@ -829,9 +850,11 @@ function taskFinished({
 		return
 	}
 	task.result = text
+	const outcome = request == null ? 'reported a command outcome' : isError ? 'failed' : 'finished'
+	const brief = request == null ? '' : ` Last request: "${request}".`
 	addNote({
 		thread: task.thread,
-		text: `[Task "${task.name}" ${isError ? 'failed' : 'finished'}; the user was already told, so don't repeat it unless asked. Last request: "${request}". Result: ${text}]`,
+		text: `[Task "${task.name}" ${outcome}; the user was already told, so don't repeat it unless asked.${brief} Result: ${text}]`,
 	})
 }
 
@@ -902,6 +925,7 @@ const threadHandlers: ThreadHandlers = {
 	async stop({ name }) {
 		const task = findTask({ name })
 		if (task == null) return `No task named "${name}".`
+		foreground?.delegatedJobs.delete(task.id)
 		stopTask({ job: task.id })
 		return `Stopped "${task.name}".`
 	},

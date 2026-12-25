@@ -13,6 +13,7 @@ final class BrainBridge {
 		case result(
 			text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int? = nil,
 			delegatedJobs: Set<String> = [])
+		case commandResult(CommandResult)
 		/// The turn stopped by an interrupt has ended; it carries no answer.
 		case interrupted(seq: Int)
 		/// The conversation has nothing left to do, as of request number `seq`.
@@ -34,6 +35,13 @@ final class BrainBridge {
 		case mcpSignInDone(name: String, status: String)
 		/// The brain process restarted: running tasks were lost.
 		case restarted
+	}
+
+	/// A background command spoke without answering a user request. Only Stop uses its sequence.
+	struct CommandResult: Decodable {
+		let text: String
+		let isError: Bool
+		let notificationSeq: Int
 	}
 
 	struct Skill: Decodable, Equatable, Identifiable {
@@ -291,6 +299,7 @@ final class BrainBridge {
 		case progress(text: String, job: String)
 		case text(String)
 		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int, delegatedJobs: Set<String>)
+		case commandResult(CommandResult)
 		case interrupted(seq: Int)
 		case idle(seq: Int)
 		case control(id: String, action: ControlAction, owner: ControlOwner)
@@ -311,7 +320,7 @@ final class BrainBridge {
 		}
 		private enum Key: String, CodingKey {
 			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
-				seq,
+				seq, notificationSeq,
 				action, servers,
 				problems, status, skills, url, error
 		}
@@ -332,6 +341,8 @@ final class BrainBridge {
 			case .text: self = .text(try c.decode(String.self, forKey: .text))
 			case .result where try c.decodeIfPresent(Bool.self, forKey: .isInterrupted) == true:
 				self = .interrupted(seq: try c.decode(Int.self, forKey: .seq))
+			case .result where job == nil && c.contains(.notificationSeq):
+				self = .commandResult(try CommandResult(from: decoder))
 			case .result:
 				self = .result(
 					text: try c.decode(String.self, forKey: .text), isError: try c.decode(Bool.self, forKey: .isError),
@@ -383,7 +394,7 @@ final class BrainBridge {
 		}
 	}
 
-	private func consume(data: Data) {
+	func consume(data: Data) {
 		buffer.append(data)
 		while let newline = buffer.firstIndex(of: 0x0A) {
 			let line = buffer.subdata(in: buffer.startIndex..<newline)
@@ -404,6 +415,7 @@ final class BrainBridge {
 		case .tool(let name, let summary, let job): onEvent?(.tool(name: name, summary: summary, job: job))
 		case .progress(let text, let job): onEvent?(.progress(text: text, job: job))
 		case .text: break  // interim narration; only the final result is spoken
+		case .commandResult(let command): onEvent?(.commandResult(command))
 		case .result(let text, let isError, let job, let isDelegated, let seq, let delegatedJobs):
 			onEvent?(
 				.result(

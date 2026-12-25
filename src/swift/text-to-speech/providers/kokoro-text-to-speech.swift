@@ -100,7 +100,8 @@ actor KokoroEngine {
 			try FileManager.default.createDirectory(at: Self.directory, withIntermediateDirectories: true)
 			let manager = KokoroAneManager(directory: Self.directory)
 			try await manager.initialize()
-			try Data().write(to: Self.installedMarker)
+			// A previously installed model can be loaded without writing to its directory again.
+			if !Self.isInstalled { try Data().write(to: Self.installedMarker) }
 			return manager
 		}
 		loading = task

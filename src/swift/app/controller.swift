@@ -20,6 +20,12 @@ final class Controller {
 			if case .dictation = self { return false }
 			return true
 		}
+
+		/// A finishing dictation goes to another app, even if the conversation changes.
+		func shouldAbortOnStop(isFinishing: Bool) -> Bool { isForBol || !isFinishing }
+
+		/// Esc or × while talking to Bol also stops the request it's working on; a dictation leaves it alone.
+		func shouldStopWorkOnCancel(isWorking: Bool) -> Bool { isForBol && isWorking }
 	}
 
 	enum State: Equatable {
@@ -29,6 +35,16 @@ final class Controller {
 		case thinking
 		/// Reading a reply aloud; `then` is what to listen for afterwards.
 		case speaking(then: ListenMode?)
+
+		enum Dismissal { case cancelListening, stop, hide }
+
+		var dismissal: Dismissal {
+			switch self {
+			case .listening: return .cancelListening
+			case .thinking, .speaking: return .stop
+			case .starting, .idle: return .hide
+			}
+		}
 	}
 
 	/// What the brain is doing with the last request.
@@ -48,6 +64,8 @@ final class Controller {
 		/// Batch transcribers give no live text, so speech is detected from the mic level.
 		var hasHeardSpeech = false
 		var isFinishing = false
+		/// "Talk to Bol" on a thread waits for an already submitted dictation to paste.
+		var isContinuingThread = false
 		/// Shown on screen and ducking other apps. A dictation waits a moment first, since a quick
 		/// fn shortcut (fn-Delete) is dropped and shouldn't flash the bar or dip the music.
 		var isRevealed = true
@@ -73,10 +91,20 @@ final class Controller {
 	}
 
 	/// One reply being spoken. Callbacks from an older one are ignored by identity.
-	private final class Speech {
+	final class Speech {
 		/// What it answers, shown above it.
 		let prompt: String
-		init(prompt: String) { self.prompt = prompt }
+		var jobs: Set<String>
+
+		init(prompt: String, jobs: Set<String>) {
+			self.prompt = prompt
+			self.jobs = jobs
+		}
+
+		func concerns(jobs stopped: Set<String>?) -> Bool {
+			guard let stopped else { return !jobs.isEmpty }
+			return !jobs.isEmpty && jobs.isSubset(of: stopped)
+		}
 	}
 
 	var config: Config
@@ -114,12 +142,34 @@ final class Controller {
 	/// Something Bol brings back once you're free: a reply or a task's result.
 	struct DeferredSpeech {
 		enum Event {
-			case result(prompt: String, text: String, isError: Bool, jobs: Set<String>)
+			case result(prompt: String, text: String, isError: Bool, jobs: Set<String>, isTask: Bool = false)
 		}
 
 		var results: [Event] = []
 		var announcement: (text: String, at: Date, jobs: Set<String>)?
 		var isEmpty: Bool { results.isEmpty && announcement == nil }
+
+		mutating func enqueue(command: BrainBridge.CommandResult, stops: ControlStops) {
+			guard command.notificationSeq > stops.throughSeq else { return }
+			results.append(
+				.result(prompt: "Background command", text: command.text, isError: command.isError, jobs: []))
+		}
+
+		mutating func nextResult(state: State, isTranscribing: Bool) -> Event? {
+			guard state == .idle, !isTranscribing, !results.isEmpty else { return nil }
+			return results.removeFirst()
+		}
+
+		/// A thread switch also stops replies waiting for the microphone to become free.
+		mutating func discardForeground(isKeepingAnswers: Bool = false) {
+			announcement = nil
+			guard !isKeepingAnswers else { return }
+			results.removeAll { event in
+				switch event {
+				case .result(_, _, _, _, let isTask): return !isTask
+				}
+			}
+		}
 
 		/// Voice Stop clears everything. Menu Stop addresses jobs by id, even across duplicate names.
 		mutating func discard(jobs: Set<String>?) {
@@ -127,18 +177,27 @@ final class Controller {
 				self = DeferredSpeech()
 				return
 			}
-			results.removeAll { event in
+			// Keep the remaining owners so separate menu stops can retire them one at a time.
+			results = results.compactMap { event in
 				switch event {
-				case .result(_, _, _, let owners): return !owners.isDisjoint(with: jobs)
+				case .result(let prompt, let text, let isError, let owners, let isTask):
+					guard !owners.isDisjoint(with: jobs) else { return event }
+					let remaining = owners.subtracting(jobs)
+					guard !remaining.isEmpty else { return nil }
+					return .result(prompt: prompt, text: text, isError: isError, jobs: remaining, isTask: isTask)
 				}
 			}
-			if let announcement, !announcement.jobs.isDisjoint(with: jobs) { self.announcement = nil }
+			if let announcement, !announcement.jobs.isEmpty {
+				let remaining = announcement.jobs.subtracting(jobs)
+				self.announcement = remaining.isEmpty ? nil : (announcement.text, announcement.at, remaining)
+			}
 		}
 	}
 
 	private(set) var lastReply = ""
 	/// The last reply as Claude wrote it (with its paragraphs and lists), for the voice bar.
 	private var lastReplyText = ""
+	private var lastReplyPrompt = ""
 	/// Files dropped on the voice bar, sent with the next request.
 	private var pendingFiles: [URL] = []
 	private(set) var lastPrompt = ""
@@ -247,19 +306,24 @@ final class Controller {
 		}
 	}
 
-	func stopEverything() {
+	/// `isKeepingAnswers`: finished replies waiting for the microphone to close are still delivered.
+	func stopEverything(isKeepingAnswers: Bool = false) {
 		pendingFiles = []
 		hud.model.attachments = []
 		// Stop the foreground. Voice Stop also calls stopTasks. Switching threads leaves jobs alone.
 		stops.throughSeq = requestSeq
 		computer.cancel(job: nil)
 		stopSpeaking()
-		if case .listening = state { abortListening() }
+		// Enter leaves the listening state before the final transcript arrives.
+		if let listening {
+			listening.isContinuingThread = false
+			if listening.mode.shouldAbortOnStop(isFinishing: listening.isFinishing) { abortListening() }
+		}
 		// Claude can still have a background command running after it replied.
 		brainTask = .idle
 		answeredSeq = requestSeq
 		brain.interrupt()
-		deferred.announcement = nil
+		deferred.discardForeground(isKeepingAnswers: isKeepingAnswers)
 		progress.end(id: ProgressTracker.conversationId)
 		hud.notice(title: "Stopped", icon: "stop.fill", hideAfter: 1.0)
 		goIdle(lingerSeconds: 1.0)
@@ -298,13 +362,13 @@ final class Controller {
 
 	func stopTasks(jobs: [String]? = nil) {
 		stops.stop(jobs: jobs)
-		deferred.discard(jobs: jobs.map { Set($0) })
 		if let jobs {
 			for job in jobs { computer.cancel(job: job) }
 		} else {
 			computer.cancelTasks()
 		}
 		brain.stopTasks(jobs: jobs)
+		stopTaskSpeech(jobs: jobs.map { Set($0) })
 		let stopped = tasks.filter { stops.contains(job: $0.job) }
 		guard !stopped.isEmpty else { return }
 		for (job, _) in stopped { progress.end(id: job) }
@@ -383,6 +447,15 @@ final class Controller {
 		brain.continueConversation(sessionId: sessionId)
 		brainTask = .idle
 		isThreadShown = false
+		if let listening {
+			// beginListening replaces the current transcription session.
+			listening.isContinuingThread = true
+			return
+		}
+		listenInContinuedThread()
+	}
+
+	private func listenInContinuedThread() {
 		beginListening(mode: .manual)
 		hud.listening(status: "Listening · continuing this thread")
 	}
@@ -459,11 +532,22 @@ final class Controller {
 
 	// MARK: State helpers
 
-	/// The × on the voice bar: stop if Bol is busy, otherwise just dismiss.
+	/// Esc and × close the microphone and stop a request in progress. Answers that arrived meanwhile are kept.
 	private func closeFromHUD() {
-		switch state {
-		case .listening, .thinking, .speaking: stopEverything()
-		case .starting, .idle: hud.hide()
+		switch state.dismissal {
+		case .cancelListening:
+			if listening?.mode.shouldStopWorkOnCancel(isWorking: brainTask == .working) == true {
+				stopEverything(isKeepingAnswers: true)
+				return
+			}
+			if listening?.mode.isForBol == true {
+				pendingFiles = []
+				hud.model.attachments = []
+			}
+			abortListening()
+			resumeAfterListening()
+		case .stop: stopEverything()
+		case .hide: hud.hide()
 		}
 	}
 
@@ -541,7 +625,7 @@ final class Controller {
 	}
 
 	/// Esc while Bol talks silences it and leaves the reply on screen; Esc again closes it.
-	/// While it listens or works, Esc stops everything.
+	/// Otherwise Esc dismisses the bar just like ×.
 	private func escapePressed() {
 		switch state {
 		case .speaking:
@@ -549,13 +633,8 @@ final class Controller {
 			stopSpeaking()
 			hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: readingSeconds(text: lastReply) + 2)
 			goIdle()
-		case .listening(.dictation):
-			abortListening()  // only the dictation: a task Bol is working on carries on
-			endDictation()
-		case .listening, .thinking:
-			stopEverything()
-		case .starting, .idle:
-			hud.hide()
+		case .listening, .thinking, .starting, .idle:
+			closeFromHUD()
 		}
 	}
 
@@ -722,7 +801,7 @@ final class Controller {
 			abortListening()
 			if mode == .followUp {
 				// Nobody followed up: settle back to showing the reply, then fade out.
-				hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: 2.5)
+				hud.replied(reply: lastReplyText, prompt: lastReplyPrompt, hideAfter: 2.5)
 			}
 			goIdle()
 		} else if Date().timeIntervalSince(current.startedAt) > Constants.maxUtteranceSeconds {
@@ -749,6 +828,7 @@ final class Controller {
 			guard let self, let current, current === self.listening else { return }
 			self.listening = nil
 			self.handleUtterance(text: current.commandText, mode: current.mode)
+			if current.isContinuingThread { self.listenInContinuedThread() }
 		}
 		current.session.flush()
 	}
@@ -814,13 +894,18 @@ final class Controller {
 			Log.info(message: "task progress [\(job)]: \(text)")
 			progress.note(milestone: text, id: job)
 			sayProgress()
-		case .screen(_, _?):
+		case .screen(_, let job?):
+			guard tasks.contains(where: { $0.job == job }) else { return }
 			showUsingComputer()
+		case .commandResult(let command):
+			// Leave the current prompt, progress, acknowledgement and thinking HUD alone.
+			deferred.enqueue(command: command, stops: stops)
+			showDeferredBackground()
 		case .result(let text, let isError, let job?, _, _, _):
 			// It stays listed until the brain says it's done (a follow-up may be queued).
 			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
 			Log.info(message: "task reply\(isError ? " (error)" : "") [\(name)]: \(text)")
-			deliver(background: .result(prompt: name, text: text, isError: isError, jobs: [job]))
+			deliver(background: .result(prompt: name, text: text, isError: isError, jobs: [job], isTask: true))
 			onStateChange?()
 		case .skills(let skills):
 			Log.info(message: "skills: \(skills.map(\.name).joined(separator: ", "))")
@@ -848,7 +933,7 @@ final class Controller {
 				if !tasks.contains(where: { $0.job == job }) { tasks.append((job, name)) }
 				follow(id: job, name: name)
 			case .done, .failed, .stopped:
-				if status == .stopped { deferred.discard(jobs: [job]) }
+				if status == .stopped { stopTaskSpeech(jobs: [job]) }
 				// A finished task's result arrives (and is removed) just before this.
 				tasks.removeAll { $0.job == job }
 				progress.end(id: job)
@@ -868,7 +953,10 @@ final class Controller {
 			computer.cancel(job: job)
 		case .control(let id, let action, let owner):
 			let reply = brain.controlReply(id: id)
-			guard !stops.contains(owner: owner) else {
+			// A stop acknowledgement lifts the temporary block. Only a new running event
+			// can make a finished or stopped job eligible for control again.
+			guard !stops.contains(owner: owner), owner.job == nil || tasks.contains(where: { $0.job == owner.job })
+			else {
 				reply(ControlResult(text: "Stopped by the user.", isError: true))
 				return
 			}
@@ -888,12 +976,12 @@ final class Controller {
 			computer.cancel()
 			stops = ControlStops()
 			brainTask = .idle
+			stopTaskSpeech(jobs: Set(tasks.map(\.job)))
 			deferred.announcement = nil
 			progress.removeAll()
 			if state == .thinking { goIdle() }
 			guard !tasks.isEmpty else { return }
 			tasks.removeAll()
-			deferred.results.removeAll()
 			onStateChange?()
 			hud.error(title: "Tasks stopped", detail: "Bol's brain restarted, so they didn't finish.")
 		case .tool(let name, let summary, nil):
@@ -905,9 +993,10 @@ final class Controller {
 			activity = "Looking at your screen"
 			onStateChange?()
 			if state == .thinking { hud.looking(reason: reason) } else { showUsingComputer() }
-		case .result(let text, let isError, nil, let isDelegated, let seq, let jobs):
+		case .result(let text, let isError, nil, let isDelegated, let seq, let owners):
 			if let seq, seq <= stops.throughSeq { return }
-			if jobs.contains(where: { stops.contains(job: $0) }) { return }
+			let jobs = owners.filter { !stops.contains(job: $0) }
+			if !isError, !owners.isEmpty, jobs.isEmpty { return }
 			answeredSeq = max(answeredSeq, seq ?? requestSeq)
 			if answeredSeq == requestSeq { deferred.announcement = nil }
 			// Even an error can have a queued turn behind it. Only local launch failures lack an idle.
@@ -921,19 +1010,15 @@ final class Controller {
 				announce(text: SpeechText.cleaned(text: text).isEmpty ? "On it." : text, jobs: jobs)
 				return
 			}
-			if case .listening = state {
-				// You're talking or dictating: it waits until you're done.
-				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs))
-				return
-			}
-			if !isThreadShown {
+			// Finishing a transcript releases the mic before the text arrives.
+			if listening != nil || !isThreadShown {
 				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs))
 				return
 			}
 			if config.isSilentMode {
 				showSilently(text: text)
 			} else {
-				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil)
+				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil, jobs: jobs)
 			}
 		}
 	}
@@ -955,35 +1040,39 @@ final class Controller {
 	}
 
 	private func showDeferredBackground() {
-		guard state == .idle, listening == nil else { return }
-		guard !deferred.results.isEmpty else {
-			sayAnnouncement()
+		guard !deferred.isEmpty else { return }
+		// Idle can follow a silent answer immediately. Give it time on screen before replacing it.
+		if (config.isSilentMode && hud.model.phase == .replied) || hud.model.phase == .error,
+			let deadline = hud.model.deadline, deadline > Date()
+		{
+			DispatchQueue.main.asyncAfter(deadline: .now() + deadline.timeIntervalSinceNow) { [weak self] in
+				self?.showDeferredBackground()
+			}
 			return
 		}
-		switch deferred.results.removeFirst() {
-		case .result(let prompt, let text, let isError, _):
+		guard let event = deferred.nextResult(state: state, isTranscribing: listening != nil) else {
+			if state == .idle, listening == nil { sayAnnouncement() }
+			return
+		}
+		switch event {
+		case .result(let prompt, let text, let isError, let jobs, _):
 			if isError {
 				hud.error(title: "Didn't work out", detail: "\(prompt): \(text)")
 			} else if !config.isSilentMode {
 				// Spoken like any reply; the next one waits until Bol is free again.
-				lastPrompt = prompt
-				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil)
+				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil, prompt: prompt, jobs: jobs)
 				return
 			} else {
 				NSSound(named: "Glass")?.play()
 				let reply = SpeechText.cleaned(text: text)
 				lastReply = reply
 				lastReplyText = text
+				lastReplyPrompt = prompt
 				hud.replied(
 					reply: text, prompt: prompt,
 					hideAfter: readingSeconds(text: reply) + 2)
 			}
-			// Several finished at once: show the next after this one has been read.
-			if !deferred.results.isEmpty {
-				DispatchQueue.main.asyncAfter(deadline: .now() + readingSeconds(text: text) + 2.5) { [weak self] in
-					self?.showDeferredBackground()
-				}
-			}
+			if !deferred.isEmpty { showDeferredBackground() }
 		}
 	}
 
@@ -999,7 +1088,7 @@ final class Controller {
 		guard let pending = deferred.announcement else { return }
 		deferred.announcement = nil
 		guard Date().timeIntervalSince(pending.at) < Constants.announcementExpirySeconds else { return }
-		say(update: pending.text, about: lastPrompt)
+		say(update: pending.text, about: lastPrompt, jobs: pending.jobs)
 	}
 
 	/// Claude hasn't answered or handed the request on yet: say it was heard, rather than stay quiet.
@@ -1035,17 +1124,19 @@ final class Controller {
 			!isPlayingSample, !(hud.model.isVisible && hud.model.phase == .replied),
 			let update = progress.next(now: Date(), checkInSeconds: config.progressCheckInSeconds)
 		else { return }
-		say(update: update.text, about: update.name ?? lastPrompt)
+		say(
+			update: update.text, about: update.name ?? lastPrompt,
+			jobs: update.id == ProgressTracker.conversationId ? [] : [update.id])
 	}
 
 	/// An update isn't a reply: no follow-up listening after it. In silent mode it's only shown.
-	private func say(update text: String, about prompt: String) {
+	private func say(update text: String, about prompt: String, jobs: Set<String>) {
 		if config.isSilentMode {
 			hud.notice(
 				title: "Update", detail: SpeechText.cleaned(text: text), icon: "hourglass",
 				hideAfter: readingSeconds(text: text))
 		} else {
-			speak(text: text, then: nil, prompt: prompt)
+			speak(text: text, then: nil, prompt: prompt, jobs: jobs)
 		}
 	}
 
@@ -1071,7 +1162,7 @@ final class Controller {
 			endListeningSession()  // not abortListening: a double-tap may follow this tap
 			state = .idle
 			if current.isRevealed {
-				endDictation()
+				resumeAfterListening()
 			} else {
 				goIdle(lingerSeconds: 0)  // never shown: whatever the bar shows stays
 				showDeferredBackground()
@@ -1095,12 +1186,12 @@ final class Controller {
 
 	private func paste(dictation text: String, app: String?) {
 		guard !text.isEmpty else {
-			endDictation()
+			resumeAfterListening()
 			return
 		}
 		dictations.add(text: text, app: app)
 		if Paster.paste(text: text) {
-			endDictation()
+			resumeAfterListening()
 		} else {
 			goIdle()
 			hud.error(
@@ -1126,13 +1217,12 @@ final class Controller {
 		}
 	}
 
-	/// Back to whatever Bol was doing before the dictation.
-	private func endDictation() {
+	/// Back to whatever Bol was doing before the microphone opened.
+	private func resumeAfterListening() {
 		goIdle(lingerSeconds: 0)
 		if state == .thinking {
 			hud.thinking(prompt: lastPrompt)
 		}
-		showDeferredBackground()
 	}
 
 	private func applyDictation(settings: DictationSettings) {
@@ -1140,23 +1230,24 @@ final class Controller {
 		hud.model.dictationKey = settings.key.glyph
 		if !settings.isEnabled, case .listening(.dictation) = state {
 			abortListening()
-			endDictation()
+			resumeAfterListening()
 		}
 	}
 
 	// MARK: Speaking
 
 	/// `prompt` is what it answers, when that isn't your latest request.
-	private func speak(text: String, then requested: ListenMode?, prompt: String? = nil) {
+	private func speak(text: String, then requested: ListenMode?, prompt: String? = nil, jobs: Set<String>) {
 		// No mic connected: listening for a follow-up would only replace the reply with an error.
 		let next = requested == .followUp && !AudioCapture.hasInputDevice ? nil : requested
 		stopSpeaking()
 		let prompt = prompt ?? lastPrompt
-		let current = Speech(prompt: prompt)
+		let current = Speech(prompt: prompt, jobs: jobs)
 		speech = current
 		state = .speaking(then: next)
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
+		lastReplyPrompt = prompt
 		hud.speaking(reply: lastReplyText, prompt: prompt)
 		speaker.speak(text: text, config: config) { [weak self, weak current] in
 			guard let self, let current, current === self.speech else { return }
@@ -1171,6 +1262,16 @@ final class Controller {
 		}
 	}
 
+	private func stopTaskSpeech(jobs: Set<String>?) {
+		deferred.discard(jobs: jobs)
+		guard speech?.concerns(jobs: jobs) == true else {
+			if let jobs { speech?.jobs.subtract(jobs) }
+			return
+		}
+		stopSpeaking()
+		goIdle()
+	}
+
 	private func stopSpeaking() {
 		guard speech != nil else { return }
 		speech = nil  // first, so the speaker's completion for it is ignored
@@ -1181,6 +1282,7 @@ final class Controller {
 	private func showSilently(text: String) {
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
+		lastReplyPrompt = lastPrompt
 		hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: readingSeconds(text: lastReply) + 2)
 		state = workingState
 	}
