@@ -6,7 +6,7 @@ import { createInterface } from 'node:readline'
 import { BOL_PROMPT, CLAUDE_BINARY, DEFAULT_PROMPT_FILE, MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR } from './constants'
 import { resolveControl } from './control'
 import { watchCustomServers } from './mcp-config'
-import { Command, emit, log } from './protocol'
+import { Command, describeBadCommand, emit, log } from './protocol'
 import {
 	closeSession,
 	continueSession,
@@ -18,10 +18,12 @@ import {
 	requestMcpStatus,
 	resetSession,
 	resumeSession,
+	resumeTasks,
 	say,
 	signInToServer,
 	stopTasks,
 } from './session'
+import { taskStatesSaved } from './tasks'
 import { exhaustiveGuard } from './utils'
 
 await Promise.all([MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR].map((dir) => mkdir(dir, { recursive: true })))
@@ -37,7 +39,7 @@ rl.on('line', async (line) => {
 	try {
 		cmd = Command.parse(JSON.parse(line))
 	} catch (e) {
-		log({ msg: `bad command ${line.slice(0, 200)}: ${e}` })
+		log({ msg: `bad command (${line.length} characters): ${describeBadCommand({ error: e })}` })
 		return
 	}
 	switch (cmd.type) {
@@ -77,8 +79,9 @@ rl.on('line', async (line) => {
 	}
 })
 
-function quit() {
+async function quit() {
 	closeSession()
+	await taskStatesSaved() // the next Bol carries on from these
 	process.exit(0)
 }
 rl.on('close', quit)
@@ -87,3 +90,4 @@ process.on('SIGTERM', quit) // the app stops the brain this way; what it started
 log({ msg: `claude code: ${CLAUDE_BINARY}` })
 watchCustomServers({ onChange: () => void reloadCustomServers() })
 emit({ type: 'ready' })
+resumeTasks()

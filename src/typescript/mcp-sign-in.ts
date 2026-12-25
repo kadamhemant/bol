@@ -51,8 +51,8 @@ export async function signIn({ query, server }: { query: Query; server: string }
 	}
 	try {
 		const reply = await query.mcpAuthenticate(server)
-		log({ msg: `mcp sign-in ${server}: ${JSON.stringify(reply).slice(0, 400)}` })
 		const url = findUrl(reply)
+		log({ msg: `mcp sign-in ${server}: ${url == null ? 'no page to open' : 'opening its page'}` })
 		if (url != null) await openInBrowser({ url })
 		emit({ type: 'mcpSignIn', name: server, url, error: null })
 		void watchSignIn({ query, server })
@@ -92,6 +92,6 @@ export const answerElicitation: OnElicitation = async (request) => {
 		emit({ type: 'mcpSignIn', name: request.serverName, url: request.url, error: null })
 		return { action: 'accept' }
 	}
-	log({ msg: `mcp ${request.serverName} asked for input Bol can't give: ${request.message.slice(0, 200)}` })
+	log({ msg: `mcp ${request.serverName} asked for input Bol can't give` })
 	return { action: 'decline' }
 }

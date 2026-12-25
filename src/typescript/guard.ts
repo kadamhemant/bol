@@ -1,0 +1,485 @@
+// The rules Bol keeps whatever the model decides: nothing is deleted for good, and nothing is sent, bought or
+// posted, without the user's yes. A hook looks at every tool call before it runs (Bol has no permission prompts)
+// and holds back the ones that need asking; the model then asks out loud, and only the user's own answer, as it
+// arrives from the app, lets that call through, once.
+//
+// It reads commands and tool names, so it can't see everything: what a click on a web page does, or what a script
+// file does when it's run. SAFETY_PROMPT asks for the same there.
+
+import { realpathSync } from 'node:fs'
+import { homedir, tmpdir } from 'node:os'
+import { basename, dirname, join, resolve } from 'node:path'
+import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk'
+import { log } from './protocol'
+import { parseShell, type Word } from './shell'
+
+/** Why a call needs the user's yes. */
+export type Concern = 'delete' | 'discard' | 'send'
+
+// MARK: Shell commands
+
+const DELETERS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'srm', 'grm', 'gshred'])
+const MAILERS = new Set(['mail', 'mailx', 'sendmail', 'msmtp', 'mutt', 'neomutt', 'swaks'])
+const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
+const INTERPRETERS = /^(python[\d.]*|node|bun|deno|ruby|perl|php|osascript|swift)$/
+const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'cargo', 'gem', 'twine'])
+const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
+/** Commands that run another one, with the options of theirs that take a value. */
+const WRAPPERS: Record<string, string[]> = {
+	sudo: ['-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U'],
+	doas: ['-u', '-C'],
+	env: ['-u', '-S', '-P'],
+	command: [],
+	builtin: [],
+	exec: ['-a'],
+	nohup: [],
+	nice: ['-n'],
+	caffeinate: ['-t', '-w'],
+	timeout: ['-s', '-k'],
+	gtimeout: ['-s', '-k'],
+	stdbuf: ['-i', '-o', '-e'],
+	xargs: ['-I', '-n', '-P', '-L', '-s', '-d', '-E', '-J', '-R', '-S'],
+}
+
+const CODE_DELETES =
+	/\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.(?:unlink|rmdir|rmtree)\(|\b(?:unlink|rm|rmdir)Sync\b|\bfs(?:\.promises)?\.(?:rm|unlink|rmdir)\b|\bFileUtils\.(?:rm|remove)|\b(?:File|Dir)\.(?:delete|unlink|rmdir)\b|\bremoveItem\b|\bunlink[ (]/
+const SCRIPT_DELETES =
+	/\bempty\s+(?:the\s+)?trash\b|\bemptyTrash\b|"System Events"[\s\S]*\bdelete\s+(?:every\s+)?(?:file|folder|disk item|item|alias)/i
+const SCRIPT_SENDS =
+	/\b(?:Mail|Messages|Microsoft Outlook|Outlook|WhatsApp|Telegram|Slack|Signal)\b[\s\S]*(?:\bsend\b|\.send\()|\.send\([\s\S]*\b(?:Mail|Messages)\b/
+
+/** Where a script is as it's read: each command can move it or set variables for the next. */
+type Scope = { cwd: string | null; variables: Map<string, string>; stash: 'none' | 'tracked' | 'untracked' | 'all' }
+
+function real(path: string): string {
+	try {
+		return realpathSync(path)
+	} catch {
+		const parent = dirname(path)
+		return parent === path ? path : join(real(parent), basename(path))
+	}
+}
+
+const TEMP_ROOTS = [...new Set([real('/tmp'), real(tmpdir())])]
+
+/** Inside a temporary folder, for sure: never the folder itself or everything in it. */
+function isTemporary({ path, cwd }: { path: string | null; cwd: string | null }): boolean {
+	if (path == null || path === '' || (cwd == null && !path.startsWith('/'))) return false
+	// The entry itself may be a link, which is what gets deleted; its folder is where that happens.
+	const full = resolve(cwd ?? '/', path)
+	const place = join(real(dirname(full)), basename(full))
+	return TEMP_ROOTS.some((root) => {
+		if (!place.startsWith(root + '/')) return false
+		return !/[*?[{]/.test(place.slice(root.length + 1).split('/')[0]!)
+	})
+}
+
+function valueOf({ word, scope }: { word: Word; scope: Scope }): string | null {
+	let value = ''
+	for (const piece of word) {
+		if ('text' in piece) value += piece.text
+		else if ('variable' in piece) {
+			const known = scope.variables.get(piece.variable)
+			if (known == null) return null
+			value += known
+		} else if (piece.script != null && /^\s*mktemp\b(?!.*(?:-p|--tmpdir))/.test(piece.script)) {
+			value += join(TEMP_ROOTS[0]!, 'mktemp')
+		} else return null
+	}
+	if (value === '~' || value.startsWith('~/')) return homedir() + value.slice(1)
+	return value
+}
+
+/** A word used as a script: what isn't known stays an unknown variable in it. */
+function scriptOf({ word, scope }: { word: Word; scope: Scope }): string {
+	return word.map((piece) => valueOf({ word: [piece], scope }) ?? '$BOL_UNKNOWN').join('')
+}
+
+function checkCode({ code, scope }: { code: string; scope: Scope }): Concern | null {
+	if (CODE_DELETES.test(code) || SCRIPT_DELETES.test(code)) return 'delete'
+	if (SCRIPT_SENDS.test(code)) return 'send'
+	// AppleScript and friends handing a command to the shell.
+	for (const match of code.matchAll(
+		/(?:do shell script|doShellScript|system|popen|execSync|exec|run|\$)\s*[([]*\s*(["'`])((?:\\.|(?!\1)[\s\S])*)\1/g,
+	)) {
+		const concern = checkScript({ script: match[2]!.replace(/\\(.)/g, '$1'), scope: { ...scope } })
+		if (concern != null) return concern
+	}
+	return null
+}
+
+function checkGit({ args, scope }: { args: (string | null)[]; scope: Scope }): Concern | null {
+	let i = 0
+	while (args[i]?.startsWith('-')) i += args[i] === '-C' || args[i] === '-c' ? 2 : 1
+	const [action, ...rest] = args.slice(i)
+	const has = (...flags: string[]) => rest.some((arg) => arg != null && flags.includes(arg))
+	const short = (letter: string) => rest.some((arg) => arg != null && new RegExp(`^-[a-zA-Z]*${letter}`).test(arg))
+	switch (action) {
+		case 'stash': {
+			const verb = rest.find((arg) => arg != null && !arg.startsWith('-'))
+			if (verb === 'drop' || verb === 'clear') return 'discard'
+			if (verb == null || verb === 'push' || verb === 'save') {
+				scope.stash =
+					has('--all') || short('a')
+						? 'all'
+						: has('--include-untracked') || short('u')
+							? 'untracked'
+							: 'tracked'
+			}
+			return null
+		}
+		case 'reset':
+			return has('--hard') && scope.stash === 'none' ? 'discard' : null
+		case 'clean':
+			if (has('--dry-run') || short('n')) return null
+			if (short('x') || short('X')) return scope.stash === 'all' ? null : 'discard'
+			return scope.stash === 'all' || scope.stash === 'untracked' ? null : 'discard'
+		case 'checkout':
+			return (has('--', '.', '--force') || short('f')) && scope.stash === 'none' ? 'discard' : null
+		case 'switch':
+			return (has('--force', '--discard-changes') || short('f')) && scope.stash === 'none' ? 'discard' : null
+		case 'restore':
+			return (has('--staged') || short('S')) && !has('--worktree') && !short('W')
+				? null
+				: scope.stash === 'none'
+					? 'discard'
+					: null
+		default:
+			return null
+	}
+}
+
+function checkCommand({
+	words,
+	input,
+	scope,
+	isFed = false,
+}: {
+	words: Word[]
+	input: string | null
+	scope: Scope
+	/** Its last arguments come from another command's output (xargs). */
+	isFed?: boolean
+}): Concern | null {
+	let rest = words
+	while (rest.length > 0) {
+		const first = rest[0]![0]
+		const assignment = first != null && 'text' in first ? /^([A-Za-z_]\w*)=/.exec(first.text) : null
+		if (assignment != null && first != null && 'text' in first) {
+			const word = [{ text: first.text.slice(assignment[0].length) }, ...rest[0]!.slice(1)]
+			const value = valueOf({ word, scope })
+			if (value == null) scope.variables.delete(assignment[1]!)
+			else scope.variables.set(assignment[1]!, value)
+		} else if (!KEYWORDS.has(valueOf({ word: rest[0]!, scope }) ?? '')) break
+		rest = rest.slice(1)
+	}
+	if (rest.length === 0) return null
+	const args = rest.map((word) => valueOf({ word, scope }))
+	const name = basename(args.shift() ?? '')
+	const scripts = rest.slice(1).map((word) => scriptOf({ word, scope }))
+
+	const wrapper = Object.hasOwn(WRAPPERS, name) ? WRAPPERS[name] : undefined
+	if (wrapper != null) {
+		if (name === 'command' && /^-[vV]/.test(args[0] ?? '')) return null
+		let i = 0
+		while (args[i]?.startsWith('-')) i += wrapper.includes(args[i]!) ? 2 : 1
+		if (name.endsWith('timeout')) i++ // how long
+		return checkCommand({ words: rest.slice(1 + i), input, scope, isFed: isFed || name === 'xargs' })
+	}
+	if (DELETERS.has(name)) {
+		const paths = args.filter((arg) => arg == null || !arg.startsWith('-'))
+		if (args.includes('--help') || args.includes('--version')) return null
+		const isSafe = !isFed && paths.length > 0 && paths.every((path) => isTemporary({ path, cwd: scope.cwd }))
+		return isSafe ? null : 'delete'
+	}
+	if (MAILERS.has(name)) return 'send'
+	if (SHELLS.has(name) || name === 'eval') {
+		if (name === 'eval') return checkScript({ script: scripts.join(' '), scope })
+		const flag = args.findIndex((arg) => arg != null && /^-[a-z]*c$/.test(arg))
+		const script = flag >= 0 ? scripts[flag + 1] : input
+		return script == null ? null : checkScript({ script, scope: { ...scope } })
+	}
+	if (PACKAGE_MANAGERS.has(name) && (args[0] === 'publish' || (name === 'twine' && args[0] === 'upload')))
+		return args.includes('--dry-run') ? null : 'send'
+	if (INTERPRETERS.test(name)) {
+		const code = scripts.filter((_, i) => /^(-[a-zA-Z]*[ecr]|--eval|--print|eval)$/.test(args[i - 1] ?? ''))
+		return checkCode({ code: [...code, input].filter((part) => part != null).join('\n'), scope })
+	}
+	switch (name) {
+		case 'cd':
+		case 'pushd': {
+			const target = args.filter((arg) => arg == null || !arg.startsWith('-'))[0]
+			if (target === undefined) scope.cwd = homedir()
+			else if (target === null) scope.cwd = null
+			else if (scope.cwd != null || target.startsWith('/')) scope.cwd = resolve(scope.cwd ?? '/', target)
+			return null
+		}
+		case 'export':
+		case 'local':
+		case 'declare':
+		case 'readonly':
+			return checkCommand({ words: rest.slice(1), input, scope })
+		case 'find': {
+			const firstTest = args.findIndex((arg) => arg != null && /^[-(!]/.test(arg))
+			const roots = args.slice(0, firstTest < 0 ? undefined : firstTest)
+			const isInTemp = roots.length > 0 && roots.every((path) => isTemporary({ path, cwd: scope.cwd }))
+			if (args.includes('-delete') && !isInTemp) return 'delete'
+			for (const [i, arg] of args.entries()) {
+				if (arg == null || !/^-(exec|execdir|ok|okdir)$/.test(arg)) continue
+				const concern = checkCommand({
+					words: rest.slice(i + 2),
+					input: null,
+					scope: { ...scope },
+					isFed: true,
+				})
+				if (concern != null && !(concern === 'delete' && isInTemp)) return concern
+			}
+			return null
+		}
+		case 'git':
+			return checkGit({ args, scope })
+		case 'rsync':
+			return args.some((arg) => arg?.startsWith('--del') || arg === '--remove-source-files') &&
+				!args.some((arg) => arg === '--dry-run' || /^-[a-zA-Z]*n/.test(arg ?? ''))
+				? 'delete'
+				: null
+		case 'diskutil':
+			return /^(erase|partition|zero|random|secureErase|deleteContainer|deleteVolume)/i.test(args[0] ?? '') ||
+				(args[0] === 'apfs' && /^(delete|erase)/i.test(args[1] ?? ''))
+				? 'delete'
+				: null
+		case 'gh':
+			return (/^(issue|pr)$/.test(args[0] ?? '') && /^(create|comment|review)$/.test(args[1] ?? '')) ||
+				(/^(release|gist)$/.test(args[0] ?? '') && args[1] === 'create')
+				? 'send'
+				: /^(repo|release|gist|issue)$/.test(args[0] ?? '') && args[1] === 'delete'
+					? 'delete'
+					: null
+		case 'ssh': {
+			const host = args.findIndex(
+				(arg, i) => !arg?.startsWith('-') && !/^-[bcDEeFIiJLlmOopQRSWw]$/.test(args[i - 1] ?? ''),
+			)
+			const script = scripts.slice(host + 1).join(' ')
+			return checkScript({ script, scope: { ...scope, cwd: null } })
+		}
+		case 'curl':
+		case 'wget':
+			return args.some(
+				(arg) =>
+					arg != null &&
+					/hooks\.slack\.com|api\.telegram\.org\/.*\/send|discord(app)?\.com\/api\/webhooks|api\.twilio\.com|chat\.postMessage/.test(
+						arg,
+					),
+			)
+				? 'send'
+				: null
+		default:
+			return null
+	}
+}
+
+function checkScript({ script, scope }: { script: string; scope: Scope }): Concern | null {
+	const { commands, nested } = parseShell({ script })
+	for (const inner of nested) {
+		const concern = checkScript({ script: inner, scope: { ...scope, variables: new Map(scope.variables) } })
+		if (concern != null) return concern
+	}
+	for (const { words, separator, input } of commands) {
+		// A stash only protects what follows if that can't run without it.
+		if (separator !== '&&') scope.stash = 'none'
+		const concern = checkCommand({ words, input, scope })
+		if (concern != null) return concern
+	}
+	return null
+}
+
+/** What a shell command would do that needs the user's yes, or null. */
+export function checkShell({ script, cwd }: { script: string; cwd: string }): Concern | null {
+	return checkScript({
+		script,
+		scope: {
+			cwd,
+			variables: new Map([
+				['TMPDIR', tmpdir()],
+				['HOME', homedir()],
+			]),
+			stash: 'none',
+		},
+	})
+}
+
+// MARK: Connected services
+
+const READS = new Set(['get', 'list', 'search', 'read', 'find', 'fetch', 'query', 'view', 'count', 'check', 'preview'])
+const DELETES = new Set(['delete', 'destroy', 'purge', 'erase'])
+const SENDS = new Set(['send', 'reply', 'forward', 'post', 'publish', 'tweet', 'respond', 'invite', 'share'])
+const BUYS = new Set(['buy', 'purchase', 'checkout', 'pay', 'refund', 'charge', 'transfer', 'subscribe'])
+
+/** A connected service's tool, by what its name says it does ("slack_send_message", "delete_event"). */
+export function checkServiceTool({ name, input }: { name: string; input: Record<string, unknown> }): Concern | null {
+	const [, server = '', tool = ''] = /^mcp__(.+?)__(.+)$/.exec(name) ?? []
+	// Bol's own tools, and browsers: what a click does isn't in the name.
+	if (tool === '' || server === 'bol' || /chrome|browser|playwright/i.test(server)) return null
+	const verbs = tool
+		.replace(/([a-z\d])([A-Z])/g, '$1_$2')
+		.toLowerCase()
+		.split(/[^a-z\d]+/)
+	const has = (set: Set<string>) => verbs.some((verb) => set.has(verb))
+	if (verbs.slice(0, 2).some((verb) => READS.has(verb))) return null
+	if (has(DELETES) || (verbs.includes('empty') && verbs.includes('trash'))) return 'delete'
+	const isDraft = /draft$/.test(tool) && verbs.at(-2) !== 'send'
+	if (isDraft) return null
+	const isOrder = verbs.includes('order') && /place|create|submit/.test(tool)
+	const isComment = verbs.includes('comment') && /create|add/.test(tool)
+	const isMessage = verbs.includes('message') && verbs.includes('schedule')
+	const isInvitation = verbs.includes('event') && Array.isArray(input.attendees) && input.attendees.length > 0
+	if (has(SENDS) || has(BUYS) || verbs[0] === 'book' || isOrder || isComment || isMessage || isInvitation)
+		return 'send'
+	return null
+}
+
+/** What a tool call would do that needs the user's yes, or null. */
+export function check({ name, input, cwd }: { name: string; input: unknown; cwd: string }): Concern | null {
+	const fields = (typeof input === 'object' && input != null ? input : {}) as Record<string, unknown>
+	const concern = checkServiceTool({ name, input: fields })
+	if (concern != null) return concern
+	return typeof fields.command === 'string' ? checkShell({ script: fields.command, cwd }) : null
+}
+
+// MARK: The user's yes
+
+/** How long a question, and then a yes, stays good. */
+const ANSWER_MS = 10 * 60_000
+
+const YES =
+	'(?:yes|yeah|yep|yup|sure|ok|okay|alright|absolutely|definitely|correct|of course|confirmed|confirm|approved)'
+const GO =
+	"(?:go ahead|go for it|do it|do that|please do|sounds good|looks good|that's (?:right|fine|good)|(?:send|post|buy|order|book|delete|empty|publish|submit|pay|share|remove|discard) (?:it|that|them|this|now))"
+const FILLER = '(?:please|now|bol|thanks|thank you|and|permanently|forever|then)'
+const ONLY_YES = new RegExp(`^(?=.*\\b(?:${YES}|${GO})\\b)(?:(?:${YES}|${GO}|${FILLER})\\b ?)+$`)
+/** "Yes, send Sam the email": a clear yes can say more, as long as it doesn't take any of it back. */
+const STARTS_WITH_YES = /^(?:yes|yeah|yep|yup|go ahead)\b/
+const TAKES_BACK =
+	/\b(?:no|not|don't|dont|never|wait|stop|cancel|but|instead|change|hold|later|unless|except|first|without)\b/
+
+export function isYes({ text }: { text: string }): boolean {
+	const words = text
+		.toLowerCase()
+		.replaceAll('’', "'")
+		.replace(/[^a-z\d' ]+/g, ' ')
+		.replace(/\s+/g, ' ')
+		.trim()
+	if (TAKES_BACK.test(words)) return false
+	return ONLY_YES.test(words) || (STARTS_WITH_YES.test(words) && words.split(' ').length <= 15)
+}
+
+/** What a question has to be about for its yes to cover a call that wasn't tried before asking. */
+const ASKS_ABOUT: Record<Concern, RegExp> = {
+	delete: /\b(?:delet|eras|remov|empty|wip|permanent|for good|get rid)/i,
+	discard: /\b(?:discard|throw|los[ei]|undo|revert|reset|drop|delet|overwrit)/i,
+	send: /\b(?:send|repl|post|publish|comment|e-?mail|messag|text|forward|invit|shar|submit|buy|purchas|order|book|pay|transfer|refund|subscri|open (?:the|a|this) (?:pull request|issue)|creat)/i,
+}
+
+/** Which held-back calls the user has been asked about, and said yes to. An owner is a task's id, or null for the thread. */
+export class Approvals {
+	private held = new Map<string | null, Set<string>>()
+	private approved = new Map<string | null, Map<string, number>>()
+	/** A yes to a question asked before trying: good for one call of a kind the question was about. */
+	private open = new Map<string | null, { question: string; until: number }>()
+	/** The last question the user heard that a yes could let something through for. */
+	private asked: { owner: string | null; question: string; at: number } | null = null
+
+	hold({ owner, call }: { owner: string | null; call: string }) {
+		const calls = this.held.get(owner) ?? new Set()
+		this.held.set(owner, calls.add(call))
+	}
+
+	/** A conversation's answer went to the user. Only a question can be answered with a yes. */
+	said({ owner, text }: { owner: string | null; text: string }) {
+		if (!text.includes('?')) return
+		const question = (text.match(/[^.!?]*\?/g) ?? []).join(' ')
+		const isAboutThis = this.held.has(owner) || Object.values(ASKS_ABOUT).some((about) => about.test(question))
+		this.asked = isAboutThis ? { owner, question, at: Date.now() } : null
+	}
+
+	/** The user's own words: spoken (`owner` undefined, answering the last question) or typed to a task. */
+	heard({ text, owner }: { text: string; owner?: string }) {
+		const asked = this.asked
+		if (owner === undefined || asked?.owner === owner) this.asked = null
+		if (asked == null || (owner !== undefined && asked.owner !== owner)) return
+		const calls = this.held.get(asked.owner)
+		this.held.delete(asked.owner)
+		this.open.delete(asked.owner)
+		if (Date.now() - asked.at > ANSWER_MS || !isYes({ text })) return
+		const until = Date.now() + ANSWER_MS
+		if (calls == null) {
+			this.open.set(asked.owner, { question: asked.question, until })
+			return
+		}
+		this.approved.set(asked.owner, new Map([...calls].map((call) => [call, until])))
+	}
+
+	/** Whether the user said yes to this call; that yes is then used up. */
+	take({ owner, call, concern }: { owner: string | null; call: string; concern: Concern }): boolean {
+		const until = this.approved.get(owner)?.get(call)
+		this.approved.get(owner)?.delete(call)
+		if (until != null) return Date.now() <= until
+		const open = this.open.get(owner)
+		if (open == null || !ASKS_ABOUT[concern].test(open.question)) return false
+		this.open.delete(owner)
+		return Date.now() <= open.until
+	}
+
+	forget({ owner }: { owner: string | null }) {
+		this.held.delete(owner)
+		this.approved.delete(owner)
+		this.open.delete(owner)
+		if (this.asked?.owner === owner) this.asked = null
+	}
+}
+
+const INSTEAD: Record<Concern, string> = {
+	delete: 'This would delete something permanently. Move it to the Trash instead (`trash <path>`). Only if the user asked for it to be gone for good, ask them',
+	discard:
+		'This would throw work away. Keep a copy first, in the same command (`git stash push --include-untracked && …`). Only if the user asked to discard it, ask them',
+	send: 'This sends, posts or pays for something, which needs the user’s yes even if they asked for it. Ask them',
+}
+
+/** Runs before every tool call of a conversation, its subagents' included. */
+export function makeGuard({ owner, approvals }: { owner: string | null; approvals: Approvals }): HookCallbackMatcher {
+	return {
+		hooks: [
+			async (event) => {
+				if (event.hook_event_name !== 'PreToolUse') return {}
+				const { tool_name: name, tool_input: input, cwd } = event
+				let concern: Concern | null
+				try {
+					concern = check({ name, input, cwd })
+				} catch (e) {
+					log({ msg: `guard failed on ${name}: ${(e as Error).name}` })
+					concern = 'delete' // unreadable: ask rather than assume
+				}
+				if (concern == null) return {}
+				// Not a Bash call's description, which the model may word differently the second time.
+				const command = (input as { command?: unknown } | null)?.command
+				const call = JSON.stringify([name, typeof command === 'string' ? command.trim() : input])
+				if (approvals.take({ owner, call, concern })) {
+					log({ msg: `guard: ${concern} approved by the user` })
+					return {}
+				}
+				approvals.hold({ owner, call })
+				log({ msg: `guard: held back a ${concern} (${name})` })
+				return {
+					hookSpecificOutput: {
+						hookEventName: 'PreToolUse',
+						permissionDecision: 'deny',
+						permissionDecisionReason:
+							`Held back by Bol. ${INSTEAD[concern]}: end your turn now with one short spoken question saying exactly what will happen, ` +
+							`e.g. "Send Sam the email saying you'll be late?". When they've said yes, make exactly this same call again. ` +
+							`If they already did, ask them to answer with just "yes". Never look for another way around this.`,
+					},
+				}
+			},
+		],
+	}
+}

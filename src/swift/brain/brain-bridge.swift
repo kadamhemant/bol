@@ -7,6 +7,8 @@ final class BrainBridge {
 	enum Event {
 		case ready
 		case tool(name: String, summary: String, job: String?)
+		/// The thread is handing request `seq` to a task: what it says about it, before the brief is even written.
+		case announcement(text: String, seq: Int)
 		/// A running task has something to tell the user before it's done.
 		case progress(text: String, job: String)
 		/// `isDelegated`: the thread's turn only handed the request to a task, so the reply is an acknowledgement.
@@ -33,8 +35,8 @@ final class BrainBridge {
 		case mcpSignIn(name: String, url: String?, error: String?)
 		/// The sign-in ended: the server's status now (connected, failed, needs-auth when it timed out…).
 		case mcpSignInDone(name: String, status: String)
-		/// The brain process restarted: running tasks were lost.
-		case restarted
+		/// The brain process restarted. Running tasks carry on in the next one, unless it isn't coming back.
+		case restarted(isComingBack: Bool)
 	}
 
 	/// A background command spoke without answering a user request. Only Stop uses its sequence.
@@ -185,7 +187,7 @@ final class BrainBridge {
 
 	func restart() {
 		stop()
-		onEvent?(.restarted)
+		onEvent?(.restarted(isComingBack: true))
 		start()
 	}
 
@@ -296,6 +298,7 @@ final class BrainBridge {
 	private enum Message: Decodable {
 		case ready
 		case tool(name: String, summary: String, job: String?)
+		case announcement(text: String, seq: Int)
 		case progress(text: String, job: String)
 		case text(String)
 		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int, delegatedJobs: Set<String>)
@@ -314,7 +317,8 @@ final class BrainBridge {
 		case log(String)
 
 		private enum Kind: String, Decodable {
-			case ready, tool, progress, text, result, idle, control, cancelControl, tasksStopped, mcpStatus, screen,
+			case ready, tool, announcement, progress, text, result, idle, control, cancelControl, tasksStopped,
+				mcpStatus, screen,
 				task, skills, mcpSignIn,
 				mcpSignInDone, log
 		}
@@ -335,6 +339,9 @@ final class BrainBridge {
 					name: try c.decode(String.self, forKey: .name),
 					summary: try c.decode(String.self, forKey: .summary),
 					job: job)
+			case .announcement:
+				self = .announcement(
+					text: try c.decode(String.self, forKey: .text), seq: try c.decode(Int.self, forKey: .seq))
 			case .progress:
 				self = .progress(
 					text: try c.decode(String.self, forKey: .text), job: try c.decode(String.self, forKey: .job))
@@ -402,9 +409,23 @@ final class BrainBridge {
 			do {
 				handle(message: try Self.decoder.decode(Message.self, from: line))
 			} catch {
-				Log.info(message: "brain: bad message \(String(decoding: line.prefix(200), as: UTF8.self)): \(error)")
+				Log.info(message: "brain: bad message (\(line.count) bytes): \(Self.describe(error: error))")
 			}
 		}
+	}
+
+	/// Where decoding failed, without the value it failed on.
+	static func describe(error: Error) -> String {
+		let (kind, context): (String, DecodingError.Context)
+		switch error {
+		case DecodingError.typeMismatch(_, let c): (kind, context) = ("wrong type", c)
+		case DecodingError.valueNotFound(_, let c): (kind, context) = ("no value", c)
+		case DecodingError.keyNotFound(let key, let c): (kind, context) = ("no \(key.stringValue)", c)
+		case DecodingError.dataCorrupted(let c): (kind, context) = ("unreadable", c)
+		default: return "unreadable"
+		}
+		let path = context.codingPath.map(\.stringValue).joined(separator: ".")
+		return path.isEmpty ? kind : "\(kind) at \(path)"
 	}
 
 	private func handle(message: Message) {
@@ -413,6 +434,7 @@ final class BrainBridge {
 			restartCount = 0
 			onEvent?(.ready)
 		case .tool(let name, let summary, let job): onEvent?(.tool(name: name, summary: summary, job: job))
+		case .announcement(let text, let seq): onEvent?(.announcement(text: text, seq: seq))
 		case .progress(let text, let job): onEvent?(.progress(text: text, job: job))
 		case .text: break  // interim narration; only the final result is spoken
 		case .commandResult(let command): onEvent?(.commandResult(command))
@@ -443,10 +465,11 @@ final class BrainBridge {
 		Log.info(message: "brain: exited with \(stopped.terminationStatus)")
 		process = nil
 		stdin = nil
-		onEvent?(.result(text: "My brain process stopped. Restarting it.", isError: true, job: nil, isDelegated: false))
-		onEvent?(.restarted)
 		restartCount += 1
-		guard restartCount < Constants.maxBrainRestarts else { return }
+		let isComingBack = restartCount < Constants.maxBrainRestarts
+		onEvent?(.result(text: "My brain process stopped. Restarting it.", isError: true, job: nil, isDelegated: false))
+		onEvent?(.restarted(isComingBack: isComingBack))
+		guard isComingBack else { return }
 		DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.start() }
 	}
 }

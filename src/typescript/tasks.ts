@@ -3,9 +3,9 @@
 // the Threads window), resuming its session if it had finished. The thread gets these as tools.
 
 import { tool } from '@anthropic-ai/claude-agent-sdk'
-import { appendFile, readFile } from 'node:fs/promises'
+import { appendFile, readFile, rename, writeFile } from 'node:fs/promises'
 import { z } from 'zod'
-import { TASKS_FILE } from './constants'
+import { TASK_STATES_FILE, TASKS_FILE } from './constants'
 import { log } from './protocol'
 
 export type TaskStatus = 'running' | 'done' | 'failed' | 'stopped'
@@ -52,10 +52,62 @@ export async function loadTaskRecords(): Promise<TaskRecord[]> {
 	return [...byId.values()]
 }
 
+const TaskStateSchema = z.object({
+	taskId: z.string(),
+	name: z.string(),
+	threadId: z.string().nullable(),
+	/** Null when Bol stopped before the task's session started. */
+	sessionId: z.string().nullable(),
+	status: z.enum(['running', 'done', 'failed', 'stopped']),
+	/** The start of its latest result. */
+	result: z.string(),
+	/** While running: what it was asked and hasn't answered yet. */
+	requests: z.array(z.string()),
+	/** How often it was picked up after a restart without finishing, so one that crashes Bol can't do so forever. */
+	resumes: z.number(),
+	at: z.string(),
+})
+export type TaskState = z.infer<typeof TaskStateSchema>
+
+const MAX_TASK_STATES = 200
+
+/** Replaces the file whole, so a crash halfway leaves the previous one. */
+let savingStates = Promise.resolve()
+export function saveTaskStates({ states }: { states: TaskState[] }) {
+	const text = JSON.stringify(states.slice(-MAX_TASK_STATES))
+	savingStates = savingStates
+		.then(async () => {
+			const draft = `${TASK_STATES_FILE}.new`
+			await writeFile(draft, text, { mode: 0o600 })
+			await rename(draft, TASK_STATES_FILE)
+		})
+		.catch((e) => log({ msg: `task states: ${e}` }))
+	return savingStates
+}
+
+/** Resolves once every save so far is on disk. */
+export const taskStatesSaved = () => savingStates
+
+export async function loadTaskStates(): Promise<TaskState[]> {
+	const text = await readFile(TASK_STATES_FILE, 'utf8').catch(() => '')
+	if (text === '') return []
+	try {
+		return z.array(TaskStateSchema).parse(JSON.parse(text))
+	} catch (e) {
+		log({ msg: `task states unreadable: ${(e as Error).name}` })
+		return []
+	}
+}
+
+/** Said to a task along with what it was asked, when Bol comes back. */
+export const RESUMED_TASK_NOTE =
+	'[Bol restarted while you were working on this, so whatever was running has stopped. Check what is already done, ' +
+	"then carry on and finish. Don't repeat a step that already went through. What you were asked is below.]"
+
 /** What the thread's own tools do; session.ts implements them. Each returns the text the model sees. */
 export type ThreadHandlers = {
-	start: (args: { name: string; brief: string }) => Promise<string>
-	message: (args: { name: string; text: string }) => Promise<string>
+	start: (args: { announcement: string; name: string; brief: string }) => Promise<string>
+	message: (args: { announcement: string; name: string; text: string }) => Promise<string>
 	list: () => Promise<string>
 	stop: (args: { name: string }) => Promise<string>
 	/** Starts an MCP server's sign-in (OAuth) and opens its page in the browser. */
@@ -63,6 +115,14 @@ export type ThreadHandlers = {
 }
 
 const asText = (text: string) => ({ content: [{ type: 'text' as const, text }] })
+
+/** First in both tools, so it's written, and said, before the long part (see `announceEarly` in session.ts). */
+const announcement = z
+	.string()
+	.min(1)
+	.describe(
+		'Write this first. One short spoken sentence for the user, read aloud right away: what you are getting done, e.g. "I\'m comparing flights to Goa." or "I\'m making the icon blue."',
+	)
 
 /** The thread's own tools: tasks, and signing in to MCP servers. */
 export function makeThreadTools({ handlers, signal }: { handlers: ThreadHandlers; signal: AbortSignal }) {
@@ -73,6 +133,7 @@ export function makeThreadTools({ handlers, signal }: { handlers: ThreadHandlers
 				"operating apps or the browser, anything that takes more than a few seconds) while you stay free for the user. It can't see this " +
 				'conversation, so the brief must hold everything it needs. Its result reaches the user when it finishes.',
 			{
+				announcement,
 				name: z
 					.string()
 					.min(1)
@@ -85,21 +146,22 @@ export function makeThreadTools({ handlers, signal }: { handlers: ThreadHandlers
 						"Self-contained instructions: the goal, the user's words, every detail, path and preference it needs",
 					),
 			},
-			async ({ name, brief }) => {
+			async ({ announcement, name, brief }) => {
 				signal.throwIfAborted()
-				return asText(await handlers.start({ name, brief }))
+				return asText(await handlers.start({ announcement, name, brief }))
 			},
 		),
 		tool(
 			'message_task',
 			"Send a follow-up to a task, running or finished: a change, more detail, or the next step. Use it whenever the user refers to a task's work instead of starting a new one.",
 			{
+				announcement,
 				name: z.string().describe("The task's name (as list_tasks shows it)"),
 				text: z.string().min(1).describe('The message, self-contained'),
 			},
-			async ({ name, text }) => {
+			async ({ announcement, name, text }) => {
 				signal.throwIfAborted()
-				return asText(await handlers.message({ name, text }))
+				return asText(await handlers.message({ announcement, name, text }))
 			},
 		),
 		tool('list_tasks', "List this conversation's tasks: name, status and latest result.", {}, async () => {
@@ -142,8 +204,8 @@ export function makeProgressTool({ onProgress }: { onProgress: (args: { text: st
 
 export const THREAD_TASK_PROMPT = `
 # Tasks
-You are the user's one long-running conversation, and you stay free for them. For anything that takes more than a few seconds or several steps (research, writing, coding, file work, operating apps or the browser), call start_task with a short unique name and a self-contained brief: the task can't see this conversation, so include the user's words, every detail, path and preference it needs. Then reply in one short sentence saying what you've started ("I've started comparing flights to Goa."): it's read aloud, so the user knows work is under way. Answer quick questions and one-step actions yourself.
-When the user refers to a task, running or finished ("tell the icon task to…", "make it blue instead"), use message_task rather than starting a new one; list_tasks shows them, stop_task stops one. Task results reach the user directly and come back to you as notes: don't repeat them unless asked.
+You are the user's one long-running conversation, and you stay free for them. For anything that takes more than a few seconds or several steps (research, writing, coding, file work, operating apps or the browser), call start_task right away with a short spoken announcement, a short unique name and a self-contained brief: the task can't see this conversation, so include the user's words, every detail, path and preference it needs. The announcement is read aloud the moment you write it, so the user knows work is under way: say nothing before the call, and end the turn by repeating it word for word (it isn't read twice), unless there's something more to tell them. Answer quick questions and one-step actions yourself.
+When the user refers to a task, running or finished ("tell the icon task to…", "make it blue instead"), use message_task rather than starting a new one; list_tasks shows them, stop_task stops one. Task results reach the user directly and come back to you as notes: don't repeat them unless asked. When a task's result asked the user something and they answer, pass the answer on with message_task at once.
 
 # Skills and sign-ins
 The user's Claude Code skills are available through the Skill tool. When they name one ("use my release skill", "run the morning brief") or a request fits one, use it, or start a task whose brief says to use that skill.
@@ -153,6 +215,6 @@ If an MCP server or connector needs the user to sign in, call sign_in_to_server 
 export function taskPrompt({ name }: { name: string }) {
 	return `
 # You are a task
-You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. Follow-up messages with changes may arrive later.
+You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later.
 `
 }

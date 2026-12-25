@@ -155,6 +155,8 @@ extension Config {
 	/// Reads the config at launch (before anything else runs, so this one read is synchronous).
 	static func load() -> Config {
 		try? FileManager.default.createDirectory(at: Constants.bolDirectory, withIntermediateDirectories: true)
+		// Conversations, memory and the log are nobody else's on this Mac to read.
+		chmod(Constants.bolDirectory.path, 0o700)
 		var config = Config()
 		do {
 			config = try decoded(data: Data(contentsOf: Constants.configFile))

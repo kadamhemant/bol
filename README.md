@@ -12,7 +12,10 @@ Mac, then tells you when it's done. Runs on your Claude subscription. [agentbol.
 macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when it's idle.
 
 > [!WARNING]
-> Bol runs Claude Code with **permission checks off**: it acts on your Mac without asking first.
+> Bol runs Claude Code with **permission checks off**: it acts on your Mac without asking first. The exceptions are
+> deleting for good, throwing away uncommitted work, and sending, posting or buying, which wait for your spoken yes.
+> Bol recognizes those in commands and connected services; for clicks in apps and web pages, and scripts it runs
+> from a file, it relies on Claude to ask.
 
 > [!NOTE]
 > Listening and plan usage use Anthropic endpoints that aren't public APIs (the ones behind Claude Code's
@@ -25,7 +28,7 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 - **Work:** every Claude Code tool, MCP servers, Claude in Chrome, and its own computer use.
 - **Models:** Claude Opus 5.6, Opus 5.5 or Fable 5.2 only, never below medium effort.
 - **Tasks:** long jobs run in the background; Bol says what it started, how it's going
-  (Settings → Voice → Task updates), and when they're done.
+  (Settings → Voice → Task updates), and when they're done. If Bol restarts, they carry on.
 - **Codex:** say "ask ChatGPT to review this project" and a task asks Codex, on your ChatGPT plan. Needs the Codex
   CLI, signed in with ChatGPT (Settings → Assistant → Codex). Read-only unless you ask for changes.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.

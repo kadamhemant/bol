@@ -1,16 +1,21 @@
 import { afterEach, expect, jest, mock, setSystemTime, test } from 'bun:test'
-import { tool, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { tool, type HookCallbackMatcher, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import type { TaskRecord } from '../../src/typescript/tasks'
+import type { TaskRecord, TaskState } from '../../src/typescript/tasks'
 
 // Drive the actual session loop and MCP handlers without a Claude process or the user's files.
 const events: Record<string, unknown>[] = []
+const logs: string[] = []
 const records: TaskRecord[] = []
+/** What's on disk: every save, and what the next start loads. */
+let states: TaskState[] = []
 const queries: FakeQuery[] = []
 type Options = {
 	resume?: string
 	settings: Record<string, unknown>
+	includePartialMessages: boolean
+	hooks: { PreToolUse: HookCallbackMatcher[] }
 	mcpServers: { bol: { tools: ReturnType<typeof tool<any>>[] } }
 }
 
@@ -68,8 +73,29 @@ class FakeQuery {
 
 	async call(name: string, input = {}) {
 		const handler = this.options.mcpServers.bol.tools.find((t) => t.name === name)!.handler
-		const response = await handler(input, {})
+		const isHandoff = name === 'start_task' || name === 'message_task'
+		const response = await handler(isHandoff ? { announcement: 'On it.', ...input } : input, {})
 		return (response.content[0] as { text: string }).text
+	}
+
+	/** Streams a tool call the way the API does, one piece of its input at a time. */
+	async stream({ name, pieces }: { name: string; pieces: string[] }) {
+		const event = (event: object) => this.send({ type: 'stream_event', parent_tool_use_id: null, event })
+		await event({ type: 'content_block_start', content_block: { type: 'tool_use', name } })
+		for (const partial_json of pieces)
+			await event({ type: 'content_block_delta', delta: { type: 'input_json_delta', partial_json } })
+		await event({ type: 'content_block_stop' })
+	}
+
+	/** Runs the PreToolUse hook on a call: the reason it's held back, or null when it may run. */
+	async guard(name: string, input: object) {
+		const event = { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, cwd: '/Users/x' } as never
+		const signal = new AbortController().signal
+		const output = await this.options.hooks.PreToolUse[0]!.hooks[0]!(event, undefined, { signal })
+		return (
+			(output as { hookSpecificOutput?: { permissionDecisionReason: string } }).hookSpecificOutput
+				?.permissionDecisionReason ?? null
+		)
 	}
 
 	async read() {
@@ -107,9 +133,12 @@ mock.module('@anthropic-ai/claude-agent-sdk', () => ({
 		return query
 	},
 }))
+const { Command, describeBadCommand } = await import('../../src/typescript/protocol')
 mock.module('../../src/typescript/protocol', () => ({
+	Command,
+	describeBadCommand,
 	emit: (event: Record<string, unknown>) => events.push(event),
-	log: () => {},
+	log: ({ msg }: { msg: string }) => logs.push(msg),
 }))
 mock.module('../../src/typescript/constants', () => ({
 	CLAUDE_BINARY: '',
@@ -122,9 +151,12 @@ mock.module('../../src/typescript/constants', () => ({
 	EFFORT: 'medium',
 	RESERVED_MCP_NAMES: ['bol'],
 	SESSION_FILE: '',
+	THREADS_DIR: '/nonexistent/threads',
+	CLAUDE_PROJECTS_DIR: '/nonexistent/projects',
 	THREADS_FILE: '',
 	MCP_FILE: '',
 	PROMPT_FILE: '',
+	RESUME_TASKS_WITHIN_MS: 3_600_000,
 	SCREEN_MODE: 'auto',
 }))
 let claudeSettings: Record<string, unknown> = {}
@@ -136,6 +168,8 @@ mock.module('../../src/typescript/tasks', () => ({
 	...tasks,
 	recordTask: async (record: TaskRecord) => records.push(record),
 	loadTaskRecords: async () => records,
+	saveTaskStates: async (saved: { states: TaskState[] }) => (states = structuredClone(saved.states)),
+	loadTaskStates: async () => states,
 }))
 const brain = await import('../../src/typescript/session')
 
@@ -156,17 +190,20 @@ afterEach(() => {
 	setSystemTime()
 	queries.length = 0
 	events.length = 0
+	logs.length = 0
 	records.length = 0
+	states = []
 })
 
 test('each new query reloads Bol settings and keeps its memory directory, including after Stop', async () => {
-	claudeSettings = { deniedMcpServers: ['first'], autoMemoryEnabled: false }
+	claudeSettings = { deniedMcpServers: ['first'], autoMemoryEnabled: false, disableAllHooks: true }
 	const q = await fresh()
 	await q.init('settings')
 	expect(q.options.settings).toEqual({
 		deniedMcpServers: ['first'],
 		autoMemoryEnabled: true,
 		autoMemoryDirectory: 'test-memory',
+		disableAllHooks: false,
 	})
 	brain.say({ text: 'ask', seq: 1 })
 	claudeSettings = { enabledPlugins: { example: false } }
@@ -183,6 +220,7 @@ test('each new query reloads Bol settings and keeps its memory directory, includ
 		skillOverrides: { example: 'off' },
 		autoMemoryEnabled: true,
 		autoMemoryDirectory: 'test-memory',
+		disableAllHooks: false,
 	})
 	expect((await resumed.read()).text).toBe('again')
 })
@@ -864,4 +902,182 @@ test('a message this SDK does not declare is ignored, and the request is still a
 	expect(events.filter((e) => e.type === 'result')).toEqual([
 		expect.objectContaining({ text: 'answer', isError: false, seq: 1 }),
 	])
+})
+
+test('the log never holds a request, a reply, or a task name or brief', async () => {
+	const q = await fresh()
+	await q.init('private-log')
+	brain.say({ text: 'secret request', seq: 1 })
+	await q.read()
+	await q.call('start_task', { name: 'secret name', brief: 'secret brief' })
+	const task = await nextQuery()
+	await task.state('running')
+	await task.background(1)
+	await task.result('secret interim reply')
+	await q.call('message_task', { name: 'secret name', text: 'secret change' })
+	const { job } = events.find((e) => e.type === 'task') as { job: string }
+	brain.messageTask({ job, text: 'secret message' })
+	await q.result('secret reply')
+	await q.result('secret failure', { is_error: true, api_error_status: 529 })
+	brain.stopTasks({ jobs: [job] })
+	expect(logs).toContain(`task ${job} started`)
+	expect(logs).toContain(`task ${job} stopped`)
+	expect(logs).toContain('result success, failed (API 529)')
+	expect(logs.filter((msg) => msg.includes('secret'))).toEqual([])
+})
+
+test('a bad command is described without its values', () => {
+	const { error } = Command.safeParse({ type: 'say', text: ['secret'], seq: 'secret' })
+	expect(describeBadCommand({ error })).toBe('invalid_type at text, invalid_type at seq')
+	expect(describeBadCommand({ error: new SyntaxError('Unexpected identifier "secret"') })).toBe('not JSON')
+})
+
+const taskState = (fields: Partial<TaskState>): TaskState => ({
+	taskId: 'cut',
+	name: 'report',
+	threadId: 'resume-thread',
+	sessionId: null,
+	status: 'running',
+	result: '',
+	requests: ['write the report'],
+	resumes: 0,
+	at: new Date().toISOString(),
+	...fields,
+})
+
+test('a task cut off by a restart carries on in its own session with everything it still owed', async () => {
+	const at = new Date().toISOString()
+	records.push({ taskId: 'cut-1', threadId: 'resume-thread', sessionId: 'cut-session', name: 'report', at })
+	states = [
+		taskState({ taskId: 'cut-1', sessionId: 'cut-session', requests: ['write the report', 'add a chart'] }),
+		taskState({ taskId: 'cut-2', name: 'unstarted' }),
+	]
+	await brain.loadTasks()
+	brain.resumeTasks()
+	const resumed = await nextQuery()
+	expect(resumed.options.resume).toBe('cut-session')
+	const { text } = await resumed.read()
+	expect(text).toStartWith('[Bol restarted')
+	expect(text).toEndWith('write the report\n\nadd a chart')
+	// It never had a session, so it starts from its brief alone.
+	const unstarted = await nextQuery()
+	expect(unstarted.options.resume).toBeUndefined()
+	expect((await unstarted.read()).text).toBe('write the report')
+	expect(events.filter((e) => e.type === 'task').map((e) => [e.job, e.status])).toEqual([
+		['cut-1', 'running'],
+		['cut-2', 'running'],
+	])
+	expect(states.find((state) => state.taskId === 'cut-1')).toMatchObject({ status: 'running', resumes: 1 })
+	await resumed.result('The report is ready.')
+	expect(events).toContainEqual(
+		expect.objectContaining({ type: 'result', job: 'cut-1', text: 'The report is ready.' }),
+	)
+	expect(states.find((state) => state.taskId === 'cut-1')).toMatchObject({
+		status: 'done',
+		result: 'The report is ready.',
+		requests: [],
+	})
+	brain.stopTasks({})
+	expect(states.find((state) => state.taskId === 'cut-2')).toMatchObject({ status: 'stopped', requests: [] })
+})
+
+test('finished, stopped, old and repeatedly cut off tasks stay put after a restart', async () => {
+	states = [
+		taskState({ taskId: 'was-failed', name: 'one', status: 'failed', result: 'No access.', requests: [] }),
+		taskState({ taskId: 'was-stopped', name: 'two', status: 'stopped', requests: [] }),
+		taskState({ taskId: 'was-old', name: 'three', at: new Date(Date.now() - 2 * 3_600_000).toISOString() }),
+		taskState({ taskId: 'was-looping', name: 'four', resumes: 5 }),
+		taskState({ taskId: 'was-deleted', name: 'five', sessionId: 'gone' }),
+	]
+	await brain.loadTasks()
+	brain.resumeTasks()
+	brain.continueSession({ sessionId: 'resume-thread' })
+	const q = await nextQuery()
+	expect(queries).toHaveLength(0)
+	expect(q.options.resume).toBe('resume-thread')
+	const list = await q.call('list_tasks')
+	expect(list).toContain('- one: failed. No access.')
+	expect(list).toContain('- two: stopped')
+	expect(list).toContain('- three: stopped. Cut off')
+	expect(list).toContain('- four: stopped. Cut off')
+	expect(list).not.toContain('five')
+})
+
+test("a running task's state always holds what it still owes", async () => {
+	const q = await fresh()
+	await q.init('owes')
+	await q.call('start_task', { name: 'owing', brief: 'first' })
+	const task = await nextQuery()
+	const mine = () => states.find((state) => state.name === 'owing')!
+	expect(mine()).toMatchObject({ status: 'running', sessionId: null, requests: ['first'] })
+	await task.init('owing-session')
+	await q.call('message_task', { name: 'owing', text: 'second' })
+	expect(mine()).toMatchObject({ sessionId: 'owing-session', requests: ['first', 'second'] })
+	await task.result('one done', { queued_turn_count: 1 })
+	expect(mine()).toMatchObject({ status: 'running', requests: ['second'] })
+	brain.closeSession() // quitting isn't stopping
+	expect(mine()).toMatchObject({ status: 'running', requests: ['second'] })
+})
+
+test('a handoff is announced as soon as its first field is written, once', async () => {
+	const q = await fresh()
+	await q.init('early')
+	expect(q.options.includePartialMessages).toBeTrue()
+	brain.say({ text: 'research flights', seq: 7 })
+	const said = () => events.filter((e) => e.type === 'announcement')
+	await q.stream({ name: 'mcp__bol__left_click', pieces: ['{"announcement":"not this one"'] })
+	expect(said()).toEqual([])
+	await q.stream({
+		name: 'mcp__bol__start_task',
+		pieces: [
+			'',
+			'{"announce',
+			'ment": "I\'m comparing \\"cheap',
+			'\\" flights."',
+			', "name": "Flights", "brief": "…',
+		],
+	})
+	const announcement = 'I\'m comparing "cheap" flights.'
+	expect(said()).toEqual([{ type: 'announcement', text: announcement, seq: 7 }])
+	const reply = await q.call('start_task', { announcement, name: 'Flights early', brief: 'find flights' })
+	expect(reply).toContain(announcement)
+	expect(said()).toHaveLength(1)
+	const task = await nextQuery()
+	expect(task.options.includePartialMessages).toBeFalse()
+	// Without streaming, the finished call announces it.
+	await q.call('message_task', { announcement: 'Adding trains.', name: 'Flights early', text: 'trains too' })
+	expect(said().at(-1)).toMatchObject({ text: 'Adding trains.' })
+})
+
+test("a task's held-back call goes through once the user says yes to its question", async () => {
+	const q = await fresh()
+	await q.init('asking')
+	await q.call('start_task', { name: 'emailing', brief: 'email Sam' })
+	const task = await nextQuery()
+	await task.init('emailing-session')
+	const send = ['mcp__gmail__send_message', { to: 'sam', body: 'late' }] as const
+	expect(await task.guard('Bash', { command: 'ls' })).toBeNull()
+	expect(await task.guard(...send)).toContain('Held back')
+	await task.result("Send Sam the email saying you'll be late?")
+	brain.say({ text: 'Yes, send it.', seq: 1 })
+	expect((await q.read()).text).toContain("Send Sam the email saying you'll be late?")
+	await q.call('message_task', { name: 'emailing', text: 'The user said yes, send it.' })
+	const again = await nextQuery()
+	expect(again.options.resume).toBe('emailing-session')
+	expect(await again.guard('mcp__gmail__send_message', { to: 'sam', body: 'different' })).toContain('Held back')
+	expect(await again.guard(...send)).toBeNull()
+	expect(await again.guard(...send)).toContain('Held back')
+	expect(logs.join('\n')).not.toContain('late')
+})
+
+test('the model claiming a yes is not one, and a new conversation forgets the question', async () => {
+	const q = await fresh()
+	await q.init('claims')
+	brain.say({ text: 'post it', seq: 1 })
+	expect(await q.guard('mcp__x__post_update', { text: 'a' })).toContain('Held back')
+	expect(await q.guard('mcp__x__post_update', { text: 'a' })).toContain('Held back')
+	await q.result('Post it to your feed?')
+	const next = await fresh()
+	brain.say({ text: 'yes', seq: 2 })
+	expect(await next.guard('mcp__x__post_update', { text: 'a' })).toContain('Held back')
 })

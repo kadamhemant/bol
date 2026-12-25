@@ -7,6 +7,8 @@ enum Constants {
 	static let bolDirectory = URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent(".bol")
 	static let configFile = bolDirectory.appendingPathComponent("config.json")
 	static let logFile = bolDirectory.appendingPathComponent("bol.log")
+	/// The log drops its older half when it grows past this.
+	static let maxLogBytes = 2_000_000
 	static let memoryDirectory = bolDirectory.appendingPathComponent("memory")
 	static let memoryIndexFile = memoryDirectory.appendingPathComponent("MEMORY.md")
 	/// Instructions appended to Claude Code's system prompt (written by Settings, read by the brain).

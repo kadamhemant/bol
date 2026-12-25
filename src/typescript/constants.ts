@@ -11,11 +11,15 @@ export const THREADS_FILE = join(BOL_DIR, 'threads.jsonl')
 export const THREADS_DIR = join(BOL_DIR, 'threads')
 /** One JSON line per task session: its id, name and the thread that started it (see tasks.ts). */
 export const TASKS_FILE = join(BOL_DIR, 'tasks.jsonl')
+/** How each recent task stands, so the ones running when Bol stops carry on when it's back (see tasks.ts). */
+export const TASK_STATES_FILE = join(BOL_DIR, 'task-states.json')
 /** Where Bol's Claude Code runs unless Settings picks another folder: its sessions get their own project, apart from yours. */
 export const WORKSPACE_DIR = join(BOL_DIR, 'workspace')
 export const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude', 'projects')
 /** A conversation idle this long is left behind: the next request starts a new one (it can still be continued from Threads). */
 export const IDLE_CONVERSATION_MS = 24 * 60 * 60 * 1000
+/** A task cut off longer ago than this isn't picked up by itself: by then it would be a surprise. */
+export const RESUME_TASKS_WITHIN_MS = 60 * 60 * 1000
 // Instructions appended to Claude Code's system prompt. Editable in Settings → Assistant;
 // the built-in default is written next to it so the app can show and restore it.
 export const PROMPT_FILE = join(BOL_DIR, 'system_prompt.md')
@@ -61,7 +65,8 @@ You are Bol, the user's voice-driven personal assistant running on their Mac.
 
 /**
  * Always sent, after BOL_PROMPT or the user's own Instructions (which replace BOL_PROMPT), so it can't be
- * edited away: Bol runs without permission prompts, so a mistake must stay undoable.
+ * edited away: Bol runs without permission prompts, so a mistake must stay undoable. guard.ts holds back the
+ * tool calls it can tell break these rules.
  */
 export const SAFETY_PROMPT = `
 # Keep everything recoverable
@@ -70,4 +75,9 @@ export const SAFETY_PROMPT = `
 - The same goes for anything else that throws work away: before overwriting a file you didn't create in this task, or running \`git reset --hard\`, \`git checkout -- <path>\` or \`git stash drop\`, keep a copy (stash it, or copy the file aside) unless the user explicitly asked to discard it.
 - Temporary files you created yourself during this task, in a temporary folder, may be removed normally.
 - If the user explicitly asks for something to be deleted permanently, or the Trash emptied, confirm once in a short sentence, then do it.
+
+# Ask before anything goes out
+- Sending an email or message, replying, posting, commenting, publishing, inviting people, buying, booking and paying can't be undone. Get everything ready, then ask the user in one short spoken question that says what and to whom or for how much ("Send Sam the email saying you'll be late?"), and end your turn there. Do it only after they say yes, even if they asked for it in the first place: speech is easily misheard.
+- This holds for every way of doing it, including clicking Send, Post, Buy or Pay in an app or on a web page, or pressing Return in a chat.
+- Bol checks this itself and holds back a call that needs a yes. When that happens, ask, and after the yes make exactly the same call again. Never look for a way around it.
 `

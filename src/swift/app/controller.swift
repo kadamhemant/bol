@@ -217,6 +217,9 @@ final class Controller {
 	private var stops = ControlStops()
 	/// The latest request when a reply last arrived.
 	private var answeredSeq = 0
+	/// The latest request whose handoff was announced, and what was said about it.
+	private var announcedSeq = 0
+	private var announcements = SpokenAnnouncements()
 	private var deferred = DeferredSpeech()
 	/// What's running, for the spoken updates.
 	private var progress = ProgressTracker()
@@ -391,7 +394,7 @@ final class Controller {
 		pendingFiles += new
 		hud.model.attachments = pendingFiles
 		hud.model.isDragActive = false
-		Log.info(message: "attached: \(new.map(\.path).joined(separator: ", "))")
+		Log.info(message: "attached: \(new.count) file(s)")
 		switch state {
 		case .listening(.manual), .listening(.followUp):
 			listening?.lastChangeAt = Date()  // more time to say what to do with it
@@ -418,6 +421,7 @@ final class Controller {
 		brainTask = .working
 		isThreadShown = isShown
 		requestSeq += 1
+		announcements = SpokenAnnouncements()
 		follow(id: ProgressTracker.conversationId, name: nil)
 		if isShown {
 			hud.thinking(prompt: shownText, isAddedToTask: isAddedToTask)
@@ -852,7 +856,7 @@ final class Controller {
 	// MARK: Commands
 
 	private func handleUtterance(text: String, mode: ListenMode) {
-		Log.info(message: "heard [\(mode)]: \(text)")
+		Log.info(message: "heard [\(mode)]: \(Log.size(of: text))")
 		switch mode {
 		case .dictation(let app):
 			paste(dictation: text, app: app)
@@ -890,8 +894,14 @@ final class Controller {
 			onBrainState?(.ready)
 		case .tool(let name, _, let job?):
 			progress.note(tool: name, id: job)  // said now and then, not shown: tasks stay out of the way
+		case .announcement(let text, let seq):
+			// Staying with the request on screen, you hear the reply itself.
+			guard seq > stops.throughSeq, !isThreadShown else { return }
+			Log.info(message: "announcement: \(Log.size(of: text))")
+			announcedSeq = max(announcedSeq, seq)
+			announce(text: text)
 		case .progress(let text, let job):
-			Log.info(message: "task progress [\(job)]: \(text)")
+			Log.info(message: "task progress [\(job)]: \(Log.size(of: text))")
 			progress.note(milestone: text, id: job)
 			sayProgress()
 		case .screen(_, let job?):
@@ -904,7 +914,7 @@ final class Controller {
 		case .result(let text, let isError, let job?, _, _, _):
 			// It stays listed until the brain says it's done (a follow-up may be queued).
 			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
-			Log.info(message: "task reply\(isError ? " (error)" : "") [\(name)]: \(text)")
+			Log.info(message: "task reply\(isError ? " (error)" : "") [\(job)]: \(Log.size(of: text))")
 			deliver(background: .result(prompt: name, text: text, isError: isError, jobs: [job], isTask: true))
 			onStateChange?()
 		case .skills(let skills):
@@ -962,7 +972,8 @@ final class Controller {
 			}
 			showUsingComputer()
 			computer.perform(action: action, owner: owner) { result in
-				if result.isError { Log.info(message: "control \(action.name.rawValue) failed: \(result.text)") }
+				// Not why: a batch's result holds what its earlier steps read, the clipboard included.
+				if result.isError { Log.info(message: "control \(action.name.rawValue) failed") }
 				reply(result)
 			}
 		case .idle(let seq), .interrupted(let seq):
@@ -972,7 +983,7 @@ final class Controller {
 			progress.end(id: ProgressTracker.conversationId)
 			if state == .thinking { goIdle() }
 			onStateChange?()
-		case .restarted:
+		case .restarted(let isComingBack):
 			computer.cancel()
 			stops = ControlStops()
 			brainTask = .idle
@@ -981,9 +992,16 @@ final class Controller {
 			progress.removeAll()
 			if state == .thinking { goIdle() }
 			guard !tasks.isEmpty else { return }
-			tasks.removeAll()
+			let count = tasks.count
+			tasks.removeAll()  // listed again as the new brain picks each one up
 			onStateChange?()
-			hud.error(title: "Tasks stopped", detail: "Bol's brain restarted, so they didn't finish.")
+			if isComingBack {
+				hud.notice(
+					title: count == 1 ? "Carrying on with your task" : "Carrying on with \(count) tasks",
+					detail: "Bol restarted", icon: "arrow.clockwise", hideAfter: 2.5)
+			} else {
+				hud.error(title: "Tasks stopped", detail: "Bol's brain keeps stopping, so they didn't finish.")
+			}
 		case .tool(let name, let summary, nil):
 			activity = HUD.describe(tool: name, summary: summary).label
 			progress.note(tool: name, id: ProgressTracker.conversationId)
@@ -1004,9 +1022,13 @@ final class Controller {
 				brainTask = .idle
 				progress.end(id: ProgressTracker.conversationId)
 			}
-			Log.info(message: "reply\(isError ? " (error)" : "")\(isDelegated ? " (handed to a task)" : ""): \(text)")
+			Log.info(
+				message:
+					"reply\(isError ? " (error)" : "")\(isDelegated ? " (handed to a task)" : ""): \(Log.size(of: text))"
+			)
 			if !isThreadShown, isDelegated, !isError {
-				// What Bol started, in its own words; the task reports when it's done.
+				// What Bol started, in its own words; the task reports when it's done. Usually already said.
+				if announcements.cover(reply: text) { return }
 				announce(text: SpeechText.cleaned(text: text).isEmpty ? "On it." : text, jobs: jobs)
 				return
 			}
@@ -1088,13 +1110,15 @@ final class Controller {
 		guard let pending = deferred.announcement else { return }
 		deferred.announcement = nil
 		guard Date().timeIntervalSince(pending.at) < Constants.announcementExpirySeconds else { return }
+		announcements.add(text: pending.text)
 		say(update: pending.text, about: lastPrompt, jobs: pending.jobs)
 	}
 
 	/// Claude hasn't answered or handed the request on yet: say it was heard, rather than stay quiet.
 	private func acknowledgeIfSlow(seq: Int) {
 		DispatchQueue.main.asyncAfter(deadline: .now() + Constants.acknowledgeSeconds) { [weak self] in
-			guard let self, self.requestSeq == seq, self.brainTask == .working, !self.isThreadShown,
+			guard let self, self.requestSeq == seq, self.announcedSeq < seq, self.brainTask == .working,
+				!self.isThreadShown,
 				self.hasUnansweredRequest
 			else { return }
 			self.announce(text: "I'm on it.")
@@ -1285,6 +1309,25 @@ final class Controller {
 		lastReplyPrompt = lastPrompt
 		hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: readingSeconds(text: lastReply) + 2)
 		state = workingState
+	}
+}
+
+/// What Bol said while handing a request to a task, so the reply that ends the turn isn't the same thing again.
+struct SpokenAnnouncements {
+	private var said: [String] = []
+
+	mutating func add(text: String) { said.append(Self.normalized(text: text)) }
+
+	/// The reply has nothing in it that wasn't just said.
+	func cover(reply: String) -> Bool {
+		guard !said.isEmpty else { return false }
+		return said.reduce(Self.normalized(text: reply)) { $0.replacingOccurrences(of: $1, with: "") }
+			.allSatisfy { $0 == " " }
+	}
+
+	private static func normalized(text: String) -> String {
+		SpeechText.cleaned(text: text).lowercased()
+			.components(separatedBy: CharacterSet.alphanumerics.inverted).filter { !$0.isEmpty }.joined(separator: " ")
 	}
 }
 

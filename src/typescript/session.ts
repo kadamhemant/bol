@@ -2,7 +2,13 @@
 // restarts, left behind after a day idle), plus tasks: named sessions the thread starts for real work
 // (see tasks.ts), each running on its own and messageable later.
 
-import { query, type Query, type SDKResultMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import {
+	query,
+	type Query,
+	type SDKPartialAssistantMessage,
+	type SDKResultMessage,
+	type SDKUserMessage,
+} from '@anthropic-ai/claude-agent-sdk'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import {
@@ -14,6 +20,7 @@ import {
 	IS_CODEX_ENABLED,
 	MEMORY_DIR,
 	PROMPT_FILE,
+	RESUME_TASKS_WITHIN_MS,
 	SAFETY_PROMPT,
 	SCREEN_MODE,
 	SESSION_FILE,
@@ -21,12 +28,16 @@ import {
 	WORKSPACE_DIR,
 } from './constants'
 import { makeCodexTool, THREAD_CODEX_PROMPT } from './codex'
+import { Approvals, makeGuard } from './guard'
 import { answerElicitation, signIn } from './mcp-sign-in'
 import {
 	loadTaskRecords,
+	loadTaskStates,
 	makeProgressTool,
 	makeThreadTools,
 	recordTask,
+	RESUMED_TASK_NOTE,
+	saveTaskStates,
 	taskPrompt,
 	THREAD_TASK_PROMPT,
 	type TaskStatus,
@@ -109,6 +120,9 @@ function restoreNotes({ requests }: { requests: Request[] }) {
 
 type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; notes: Note[]; seq: number }
 
+/** What the user was asked about, and said yes to (see guard.ts). */
+const approvals = new Approvals()
+
 /** Message kinds this SDK doesn't declare, each logged once. */
 const unknownMessageTypes = new Set<string>()
 
@@ -139,6 +153,10 @@ class Conversation {
 	private bolTools: ReturnType<typeof makeBolTools>
 	/** Successful handoffs this turn, excluding any the model itself stopped. */
 	readonly delegatedJobs = new Set<string>()
+	/** The handoff being written right now: its input so far, until its announcement is complete. */
+	private handoff: string | null = null
+	/** What this turn's handoffs already told the user. */
+	private announced = new Set<string>()
 	/** What the model has said since its last tool call this turn; together they are the answer. */
 	private answerParts: string[] = []
 	/** The latest request's sequence number, echoed in `idle` so the app can tell a stale one. */
@@ -265,7 +283,7 @@ class Conversation {
 				sessionStore: archive,
 				model: process.env.BOL_MODEL,
 				effort: EFFORT,
-				// Every tool call runs without asking: Bol never stops to confirm an action.
+				// No permission prompts: the guard (in `hooks`) holds back what needs the user's yes.
 				permissionMode: 'bypassPermissions',
 				allowDangerouslySkipPermissions: true,
 				pathToClaudeCodeExecutable: CLAUDE_BINARY,
@@ -277,7 +295,16 @@ class Conversation {
 				...(this.taskName != null && origin.kind === 'fresh' ? { title: this.taskName } : {}),
 				// Claude Code's own memory system, pointed at a single global directory:
 				// MEMORY.md index is loaded each session; individual memories are read on demand.
-				settings: { ...claudeSettings, autoMemoryEnabled: true, autoMemoryDirectory: MEMORY_DIR },
+				settings: {
+					...claudeSettings,
+					autoMemoryEnabled: true,
+					autoMemoryDirectory: MEMORY_DIR,
+					// The guard below is a hook, so hooks can't be off here.
+					disableAllHooks: false,
+				},
+				hooks: { PreToolUse: [makeGuard({ owner: this.job, approvals })] },
+				// To hear a handoff's announcement while its brief is still being written.
+				includePartialMessages: this.job == null,
 				extraArgs: IS_CHROME_ENABLED ? { chrome: null } : {},
 				mcpServers: this.mcpServers({ custom }),
 				// No product telemetry / error reporting (Datadog etc.) from Bol's Claude process.
@@ -296,6 +323,31 @@ class Conversation {
 		if (this.job == null) void this.reportSkills()
 
 		return { q, custom }
+	}
+
+	/** Says what's being handed to a task as soon as that much is written, seconds before the call is complete. */
+	private announceEarly({ event }: { event: SDKPartialAssistantMessage['event'] }) {
+		if (event.type === 'content_block_start') {
+			const block = event.content_block
+			const isHandoff = block.type === 'tool_use' && /^mcp__bol__(start|message)_task$/.test(block.name)
+			this.handoff = isHandoff ? '' : null
+		} else if (event.type === 'content_block_stop') this.handoff = null
+		else if (event.type === 'content_block_delta' && event.delta.type === 'input_json_delta') {
+			if (this.handoff == null) return
+			this.handoff += event.delta.partial_json
+			const text = /^\s*\{\s*"announcement"\s*:\s*("(?:[^"\\]|\\.)*")/.exec(this.handoff)?.[1]
+			if (text == null) return
+			this.handoff = null
+			try {
+				this.announce({ text: JSON.parse(text) })
+			} catch {} // not valid yet somehow: the finished call announces it
+		}
+	}
+
+	announce({ text }: { text: string }) {
+		if (this.isClosed || text.trim() === '' || this.announced.has(text)) return
+		this.announced.add(text)
+		this.emit({ type: 'announcement', text, seq: this.seq })
 	}
 
 	private logUnknownMessage({ message }: { message: { type?: unknown } }) {
@@ -408,10 +460,12 @@ class Conversation {
 						break
 					case 'result': {
 						const isSuccess = m.subtype === 'success'
-						if (!isSuccess)
+						if (!isSuccess || m.is_error) {
+							const status = isSuccess && m.api_error_status != null ? ` (API ${m.api_error_status})` : ''
 							log({
-								msg: `result ${m.subtype}${this.job == null ? '' : ` job=${this.job}`}`,
+								msg: `result ${m.subtype}, failed${status}${this.job == null ? '' : ` job=${this.job}`}`,
 							})
+						}
 						if (this.isIdleCompacting && m.origin?.kind !== 'task-notification') {
 							this.isIdleCompacting = false
 							for (const request of this.pending)
@@ -435,7 +489,7 @@ class Conversation {
 							// This Claude process still holds a token that's since been replaced in the keychain.
 							// A new process reads the current login; the conversation is resumed, not lost.
 							log({
-								msg: `auth failed${this.job == null ? '' : ` (job ${this.job})`}: ${text}; restarting Claude Code`,
+								msg: `auth failed${this.job == null ? '' : ` (job ${this.job})`}, restarting Claude Code`,
 							})
 							this.hasRetriedAuth = true
 							await this.restart({
@@ -444,7 +498,7 @@ class Conversation {
 							return
 						}
 						if (isAuthFailed) {
-							log({ msg: `auth failed again${this.job == null ? '' : ` (job ${this.job})`}: ${text}` })
+							log({ msg: `auth failed again${this.job == null ? '' : ` (job ${this.job})`}` })
 							this.hasRetriedAuth = false
 							this.finished({
 								result: m,
@@ -470,8 +524,10 @@ class Conversation {
 						this.finished({ text, isError: !isSuccess || m.is_error, result: m })
 						break
 					}
-					case 'user':
 					case 'stream_event':
+						if (m.parent_tool_use_id == null) this.announceEarly({ event: m.event })
+						break
+					case 'user':
 					case 'tool_progress':
 					case 'tool_use_summary':
 					case 'auth_status':
@@ -523,6 +579,8 @@ class Conversation {
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.heldTimer = null
 		this.delegatedJobs.clear()
+		this.announced.clear()
+		this.handoff = null
 		this.answerParts = []
 		this.liveTaskCount = 0
 		this.sessionId = null
@@ -663,6 +721,7 @@ class Conversation {
 			// result's idle accounting alone. Fence Stop by the actual sequence, not the one
 			// just below the first waiting request (which could itself have been stopped).
 			this.delegatedJobs.clear()
+			approvals.said({ owner: this.job, text })
 			const first = this.pending[0]
 			if (this.job == null) {
 				const seq = first == null ? this.seq : first.seq - 1
@@ -686,7 +745,7 @@ class Conversation {
 		if (this.job != null && this.liveTaskCount > 0 && !isError) {
 			this.heldResult = { text, answered, possiblyFolded }
 			log({
-				msg: `job ${this.job}: interim reply while ${this.liveTaskCount} task(s) run: ${text.slice(0, 120)}`,
+				msg: `job ${this.job}: interim reply while ${this.liveTaskCount} task(s) run`,
 			})
 			return
 		}
@@ -710,6 +769,8 @@ class Conversation {
 		if (isError && this.job == null) restoreNotes({ requests: answered })
 		const seq = answered.at(-1)?.seq ?? this.seq
 		this.lastResult = { isError, seq, possiblyFolded }
+		this.announced.clear()
+		if (!isError) approvals.said({ owner: this.job, text })
 		const isDelegated = this.delegatedJobs.size > 0
 		const delegatedJobs = [...this.delegatedJobs].filter((id) => tasks.get(id)?.status !== 'stopped')
 		this.delegatedJobs.clear()
@@ -727,6 +788,8 @@ class Conversation {
 			if (!this.hasStateEvents && this.pending.length === 0) this.idle()
 			return
 		}
+		const task = tasks.get(this.job)
+		if (task?.conversation === this) task.requests.splice(0, answered.length)
 		taskFinished({ conversation: this, text, isError, request: answered.map((r) => r.text).join('\n') })
 		if (this.pending.length === 0) finishTaskSession({ conversation: this, isError })
 	}
@@ -766,12 +829,45 @@ type Task = {
 	result: string
 	/** What it last reported while running, for list_tasks. */
 	progress: string
+	/** What it was asked and hasn't answered yet, to ask again if Bol restarts. */
+	requests: string[]
+	/** Restarts it has been carried across since it was last asked something. */
+	resumes: number
 }
 const tasks = new Map<string, Task>()
 
-/** Earlier tasks, from ~/.bol/tasks.jsonl, so they can be messaged after a restart. */
+/** Restarts one task is carried across, so a task that crashes Bol can't do it forever. */
+const MAX_TASK_RESUMES = 5
+
+/** Earlier tasks, so they can be messaged after a restart; `resumeTasks` picks up the ones it cut off. */
 export async function loadTasks() {
-	for (const record of await loadTaskRecords()) {
+	const [records, states] = await Promise.all([loadTaskRecords(), loadTaskStates()])
+	const recorded = new Set(records.map((record) => record.taskId))
+	for (const state of states) {
+		// One with a session but no record was deleted with its thread.
+		if (tasks.has(state.taskId) || (state.sessionId != null && !recorded.has(state.taskId))) continue
+		const wasRunning = state.status === 'running'
+		const last = state.sessionId == null ? null : await lastActivity({ sessionId: state.sessionId })
+		const cutOffAt = Math.max(last?.getTime() ?? 0, Date.parse(state.at) || 0)
+		const isResumable =
+			wasRunning && state.resumes < MAX_TASK_RESUMES && Date.now() - cutOffAt <= RESUME_TASKS_WITHIN_MS
+		tasks.set(state.taskId, {
+			id: state.taskId,
+			name: state.name,
+			thread: threadFor({ id: state.threadId }),
+			sessionId: state.sessionId,
+			conversation: null,
+			status: wasRunning && !isResumable ? 'stopped' : state.status,
+			result:
+				wasRunning && !isResumable
+					? 'Cut off when Bol stopped; message it to carry on from where it was.'
+					: state.result,
+			progress: '',
+			requests: state.requests,
+			resumes: state.resumes,
+		})
+	}
+	for (const record of records) {
 		if (tasks.has(record.taskId)) continue
 		tasks.set(record.taskId, {
 			id: record.taskId,
@@ -782,8 +878,43 @@ export async function loadTasks() {
 			status: 'done',
 			result: '',
 			progress: '',
+			requests: [],
+			resumes: 0,
 		})
 	}
+}
+
+/** Carries on with the tasks that were running when Bol last stopped. */
+export function resumeTasks() {
+	for (const task of tasks.values()) {
+		if (task.status !== 'running' || task.conversation != null) continue
+		const text = task.requests.splice(0).join('\n\n')
+		const resumes = task.resumes + 1
+		sendToTask({
+			task,
+			text: text === '' ? 'Carry on.' : text,
+			// Without a session it never got going: it simply starts now.
+			context: task.sessionId == null ? [] : [{ order: 0, text: RESUMED_TASK_NOTE }],
+			resumes,
+		})
+		log({ msg: `task ${task.id} resumed after a restart (${resumes})` })
+	}
+}
+
+function saveStates() {
+	void saveTaskStates({
+		states: [...tasks.values()].map((task) => ({
+			taskId: task.id,
+			name: task.name,
+			threadId: task.thread.id,
+			sessionId: task.sessionId,
+			status: task.status,
+			result: task.result.slice(0, 500),
+			requests: task.requests,
+			resumes: task.resumes,
+			at: new Date().toISOString(),
+		})),
+	})
 }
 
 /** Prefer this thread. An explicit earlier name is usable only when it identifies one task. */
@@ -803,6 +934,7 @@ async function taskSessionStarted({ taskId, sessionId }: { taskId: string; sessi
 	if (task.sessionId === sessionId) return
 	task.sessionId = sessionId
 	taskEvent({ task })
+	saveStates()
 	await saveTask({ task })
 }
 
@@ -829,6 +961,7 @@ function bindThread({ id }: { id: string }) {
 			task.thread = activeThread
 			void saveTask({ task })
 		}
+		saveStates()
 	}
 	saveSession({ id })
 }
@@ -850,6 +983,7 @@ function taskFinished({
 		return
 	}
 	task.result = text
+	saveStates()
 	const outcome = request == null ? 'reported a command outcome' : isError ? 'failed' : 'finished'
 	const brief = request == null ? '' : ` Last request: "${request}".`
 	addNote({
@@ -864,11 +998,23 @@ function finishTaskSession({ conversation, isError }: { conversation: Conversati
 	conversation.close()
 	task.conversation = null
 	task.status = isError ? 'failed' : 'done'
+	task.requests = []
 	taskEvent({ task })
+	saveStates()
 }
 
 /** Sends `text` to a task: into its running session, or by reopening its finished one. */
-function sendToTask({ task, text }: { task: Task; text: string }) {
+function sendToTask({
+	task,
+	text,
+	context = [],
+	resumes = 0,
+}: {
+	task: Task
+	text: string
+	context?: Note[]
+	resumes?: number
+}) {
 	if (task.conversation == null) {
 		const conversation = new Conversation({ job: task.id, taskName: task.name })
 		task.conversation = conversation
@@ -878,12 +1024,19 @@ function sendToTask({ task, text }: { task: Task; text: string }) {
 	}
 	task.status = 'running'
 	task.progress = ''
-	task.conversation.say({ text, context: [], seq: 0 })
+	task.requests.push(text)
+	task.resumes = resumes
+	task.conversation.say({ text, context, seq: 0 })
 	taskEvent({ task })
+	saveStates()
+}
+
+function heard({ announcement }: { announcement: string }) {
+	return `The user has already heard "${announcement}": end your turn by repeating exactly that, or, if there's more to tell them, say only what's new.`
 }
 
 const threadHandlers: ThreadHandlers = {
-	async start({ name, brief }) {
+	async start({ announcement, name, brief }) {
 		const existing = findTask({ name })
 		if (existing != null && existing.thread === activeThread) {
 			return `There's already a task named "${existing.name}" (${existing.status}). Use message_task to change it, or pick another name.`
@@ -897,20 +1050,24 @@ const threadHandlers: ThreadHandlers = {
 			status: 'running',
 			result: '',
 			progress: '',
+			requests: [],
+			resumes: 0,
 		}
 		tasks.set(task.id, task)
 		foreground?.delegatedJobs.add(task.id)
+		foreground?.announce({ text: announcement })
 		sendToTask({ task, text: brief })
-		log({ msg: `task ${task.id} "${task.name}" started: ${brief.slice(0, 160)}` })
-		return `Started task "${task.name}". Its result will reach the user when it's done; reply in one short sentence.`
+		log({ msg: `task ${task.id} started` })
+		return `Started task "${task.name}". Its result will reach the user when it's done. ${heard({ announcement })}`
 	},
-	async message({ name, text }) {
+	async message({ announcement, name, text }) {
 		const task = findTask({ name })
 		if (task == null) return `No task named "${name}". ${await threadHandlers.list()}`
 		foreground?.delegatedJobs.add(task.id)
+		foreground?.announce({ text: announcement })
 		sendToTask({ task, text })
-		log({ msg: `task ${task.id} "${task.name}" messaged: ${text.slice(0, 160)}` })
-		return `Sent to "${task.name}"${task.sessionId == null ? '' : ', which is working on it again'}.`
+		log({ msg: `task ${task.id} messaged` })
+		return `Sent to "${task.name}"${task.sessionId == null ? '' : ', which is working on it again'}. ${heard({ announcement })}`
 	},
 	async list() {
 		const own = [...tasks.values()].filter((task) => task.thread === activeThread)
@@ -948,12 +1105,13 @@ export function messageTask({ job, text }: { job: string; text: string }) {
 		log({ msg: `message for unknown task ${job}` })
 		return
 	}
+	approvals.heard({ text, owner: job })
 	sendToTask({ task, text })
 	addNote({
 		thread: task.thread,
 		text: `[The user sent task "${task.name}" a message from the Threads window: "${text}"]`,
 	})
-	log({ msg: `task ${task.id} "${task.name}" messaged from Threads: ${text.slice(0, 160)}` })
+	log({ msg: `task ${task.id} messaged from Threads` })
 }
 
 /**
@@ -967,6 +1125,7 @@ export function forgetThread({ sessionId }: { sessionId: string }) {
 		stopTask({ job: task.id })
 		tasks.delete(task.id)
 	}
+	saveStates()
 	if (activeThread.id === sessionId) {
 		interruptSession()
 		resetSession()
@@ -986,8 +1145,11 @@ function stopTask({ job }: { job: string }) {
 	task.conversation.close()
 	task.conversation = null
 	task.status = 'stopped'
+	task.requests = []
+	approvals.forget({ owner: job })
 	taskEvent({ task })
-	log({ msg: `task ${job} "${task.name}" stopped` })
+	saveStates()
+	log({ msg: `task ${job} stopped` })
 }
 
 // Keep rapid reset, continue and init writes in command order.
@@ -1103,6 +1265,7 @@ function leaveIdleConversation() {
 export function say({ text, seq }: { text: string; seq: number }) {
 	leaveIdleConversation()
 	ensureSession()
+	approvals.heard({ text })
 	foreground!.say({ text, context: activeThread.notes.splice(0), seq })
 }
 
@@ -1112,6 +1275,7 @@ export function continueSession({ sessionId }: { sessionId: string }) {
 	thread.lastActivityAt = Date.now()
 	if (activeThread === thread) return
 	foreground?.close()
+	approvals.forget({ owner: null })
 	activeThread = thread
 	saveSession({ id: sessionId })
 	startForeground()
@@ -1133,6 +1297,7 @@ export function closeSession() {
 /** A new thread. Running tasks carry on; they belong to the thread that started them. */
 export function resetSession() {
 	foreground?.close()
+	approvals.forget({ owner: null })
 	activeThread = threadFor({ id: null })
 	saveSession({ id: '' })
 	startForeground()

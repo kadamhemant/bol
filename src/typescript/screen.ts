@@ -124,6 +124,8 @@ export function makeBolTools({
 	return createSdkMcpServer({
 		name: 'bol',
 		version: '1.0.0',
+		// Never behind Claude Code's tool search, which costs a whole extra turn before the first use.
+		alwaysLoad: true,
 		tools: [
 			...(SCREEN_MODE === 'off'
 				? []

@@ -7,6 +7,7 @@
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
 //                    | {type:"result", text, isError, seq, notificationSeq?, isInterrupted?, isDelegated?, delegatedJobs?}
+//                    | {type:"announcement", text, seq}: the thread is handing the request to a task; said at once
 //                    | {type:"progress", job, text}: a running task has something to tell the user
 //                    | {type:"screen", reason} | {type:"log", msg}
 //                    | {type:"idle", seq} | {type:"control", id, action, job, threadId, seq} | {type:"cancelControl", job?}
@@ -53,6 +54,13 @@ export function emit(obj: Record<string, unknown>) {
 	process.stdout.write(JSON.stringify(obj) + '\n')
 }
 
+/** Which fields of a command were wrong, without their values: a command can hold what the user said. */
+export function describeBadCommand({ error }: { error: unknown }): string {
+	if (!(error instanceof z.ZodError)) return 'not JSON'
+	return error.issues.map((issue) => `${issue.code} at ${issue.path.join('.') || 'the top'}`).join(', ')
+}
+
+/** To ~/.bol/bol.log, through the app. Never the user's words, a reply, or a task's name or brief. */
 export function log({ msg }: { msg: string }) {
 	emit({ type: 'log', msg })
 }
