@@ -5,6 +5,7 @@ set -euo pipefail
 cd "$(dirname "$0")"
 bun check src/typescript/index.ts
 bun fmt --check .
+bun test tests/typescript
 swift format lint --strict -r src/swift tests/swift
 DEV=/Library/Developer/CommandLineTools/Library/Developer
 FLAGS=()

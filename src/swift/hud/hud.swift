@@ -1266,6 +1266,8 @@ final class HUD {
 			case "scroll": return ("arrow.up.and.down", "Scrolling")
 			case "open_application": return ("macwindow", s.isEmpty ? "Opening an app" : "Opening \(s)")
 			case "read_clipboard", "write_clipboard": return ("doc.on.clipboard", "Using the clipboard")
+			case "ask_codex": return ("chevron.left.forwardslash.chevron.right", "Asking Codex")
+			case "report_progress": return ("text.bubble", "Telling you how it's going")
 			case "wait": return ("hourglass", "Waiting")
 			case "computer_batch": return ("cursorarrow.click.2", s.isEmpty ? "Operating your Mac" : s)
 			default: return ("cursorarrow.click", "Clicking")

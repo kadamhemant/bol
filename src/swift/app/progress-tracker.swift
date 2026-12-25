@@ -74,6 +74,7 @@ struct ProgressTracker {
 			return "using Chrome"
 		}
 		if tool == "mcp__bol__report_progress" { return nil }
+		if tool == "mcp__bol__ask_codex" { return "waiting for Codex" }
 		if tool == "mcp__bol__look_at_screen" { return "looking at your screen" }
 		if tool.hasPrefix("mcp__bol__") { return "using your Mac" }
 		switch tool {

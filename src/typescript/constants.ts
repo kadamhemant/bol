@@ -26,6 +26,8 @@ export const MCP_FILE = join(BOL_DIR, 'mcp.json')
 export const RESERVED_MCP_NAMES = ['bol']
 
 export const IS_CHROME_ENABLED = process.env.BOL_CHROME !== '0'
+/** Tasks may ask Codex when the user wants ChatGPT (Settings → Assistant → Codex). */
+export const IS_CODEX_ENABLED = process.env.BOL_CODEX !== '0'
 // Screen access: "auto" (Claude looks when needed) or "off".
 /** Reasoning effort for every request and task (Settings → Assistant → Effort). Never below medium: anything else, `low` included, runs at medium. */
 export const EFFORT = z.enum(['medium', 'high', 'xhigh', 'max']).catch('medium').parse(process.env.BOL_EFFORT)

@@ -74,10 +74,12 @@ rl.on('line', async (line) => {
 	}
 })
 
-rl.on('close', () => {
+function quit() {
 	closeSession()
 	process.exit(0)
-})
+}
+rl.on('close', quit)
+process.on('SIGTERM', quit) // the app stops the brain this way; what it started must stop too
 
 log({ msg: `claude code: ${CLAUDE_BINARY}` })
 await loadTasks()

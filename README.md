@@ -26,6 +26,8 @@ macOS 13+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 - **Models:** Claude Opus 5.5 or Fable 5.2 only, never below medium effort.
 - **Tasks:** long jobs run in the background; Bol says what it started, how it's going
   (Settings → Voice → Task updates), and when they're done.
+- **Codex:** say "ask ChatGPT to review this project" and a task asks Codex, on your ChatGPT plan. Needs the Codex
+  CLI, signed in with ChatGPT (Settings → Assistant → Codex). Read-only unless you ask for changes.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
 

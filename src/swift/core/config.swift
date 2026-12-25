@@ -29,6 +29,8 @@ struct Config: Codable, Equatable {
 	var otherAudioLevel = 0.2
 
 	var isChromeEnabled = true
+	/// Tasks may ask Codex, on your ChatGPT plan, when you ask for it.
+	var isCodexEnabled = true
 	var screenAccess = ScreenAccess.auto
 	var claudeModel = ClaudeModel.opus
 	var claudeEffort = ClaudeEffort.medium

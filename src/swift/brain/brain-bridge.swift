@@ -50,6 +50,7 @@ final class BrainBridge {
 		let claudeModel: ClaudeModel
 		let claudeEffort: ClaudeEffort
 		let isChromeEnabled: Bool
+		let isCodexEnabled: Bool
 		let screenAccess: ScreenAccess
 
 		init(config: Config) {
@@ -57,6 +58,7 @@ final class BrainBridge {
 			claudeModel = config.claudeModel
 			claudeEffort = config.claudeEffort
 			isChromeEnabled = config.isChromeEnabled
+			isCodexEnabled = config.isCodexEnabled
 			screenAccess = config.screenAccess
 		}
 
@@ -66,6 +68,7 @@ final class BrainBridge {
 			env["BOL_CWD"] = workingDirectory
 			env["BOL_MODEL"] = claudeModel.rawValue
 			env["BOL_EFFORT"] = claudeEffort.rawValue
+			env["BOL_CODEX"] = isCodexEnabled ? "1" : "0"
 			env["BOL_CHROME"] = isChromeEnabled ? "1" : "0"
 			env["BOL_SCREEN"] = screenAccess.rawValue
 			// The SDK must use the subscription login, not a stray API key.

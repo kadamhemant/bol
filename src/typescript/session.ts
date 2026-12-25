@@ -11,6 +11,7 @@ import {
 	EFFORT,
 	IDLE_CONVERSATION_MS,
 	IS_CHROME_ENABLED,
+	IS_CODEX_ENABLED,
 	MEMORY_DIR,
 	PROMPT_FILE,
 	SAFETY_PROMPT,
@@ -19,6 +20,7 @@ import {
 	THREADS_FILE,
 	WORKSPACE_DIR,
 } from './constants'
+import { makeCodexTool, THREAD_CODEX_PROMPT } from './codex'
 import { answerElicitation, signIn } from './mcp-sign-in'
 import {
 	loadTaskRecords,
@@ -104,6 +106,8 @@ class Conversation {
 	request: string | null = null
 	private query: Query | null = null
 	private isClosed = false
+	/** Aborted on close, to stop a Codex run this task is waiting for. */
+	private readonly closing = new AbortController()
 	/** Bol's own tools, kept so the server set can be replaced live without recreating them. */
 	private readonly bolTools: ReturnType<typeof makeBolTools>
 	/** Requests sent but not yet answered: a task stays open while more are queued. */
@@ -144,7 +148,10 @@ class Conversation {
 			extraTools:
 				taskName == null
 					? makeThreadTools({ handlers: threadHandlers })
-					: [makeProgressTool({ onProgress: ({ text }) => this.reportProgress({ text }) })],
+					: [
+							makeProgressTool({ onProgress: ({ text }) => this.reportProgress({ text }) }),
+							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal: this.closing.signal })] : []),
+						],
 		})
 	}
 
@@ -171,6 +178,7 @@ class Conversation {
 
 	close() {
 		this.isClosed = true
+		this.closing.abort()
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.cancelIdleCompact()
 		try {
@@ -183,7 +191,11 @@ class Conversation {
 	async run({ origin }: { origin: Origin }) {
 		const [resume, prompt, custom] = await Promise.all([resumeId({ origin }), currentPrompt(), loadCustomServers()])
 		const append =
-			prompt + SAFETY_PROMPT + (this.taskName == null ? THREAD_TASK_PROMPT : taskPrompt({ name: this.taskName }))
+			prompt +
+			SAFETY_PROMPT +
+			(this.taskName == null
+				? THREAD_TASK_PROMPT + (IS_CODEX_ENABLED ? THREAD_CODEX_PROMPT : '')
+				: taskPrompt({ name: this.taskName }))
 		if (origin.kind === 'resume' && resume != null) {
 			this.lastActivityAt = (await lastActivity({ sessionId: resume }))?.getTime() ?? Date.now()
 		}
