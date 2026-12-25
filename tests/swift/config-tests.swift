@@ -58,6 +58,23 @@ import Testing
 		#expect(try Config.decoded(data: data) == original)
 	}
 
+	@Test func keepsACopyOfAConfigItCannotRead() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let file = directory.appendingPathComponent("config.json")
+		let data = Data(#"{"textToSpeech": {"provider": "from-a-newer-build"}}"#.utf8)
+		try data.write(to: file)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+		#expect(throws: DecodingError.self) { try Config.decoded(data: data) }
+
+		let copy = try #require(Config.keepUnreadable(file: file))
+		#expect(try Data(contentsOf: copy) == data)
+		#expect(try Data(contentsOf: file) == data)
+		let permissions = try FileManager.default.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int
+		#expect(permissions == 0o600)
+	}
+
 	@Test func storesOnlyNonEmptyTrimmedKeys() {
 		var keys = APIKeys()
 		keys[.openai] = "  sk-abc \n"

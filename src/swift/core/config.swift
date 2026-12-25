@@ -159,6 +159,7 @@ extension Config {
 			Log.info(message: "config: none yet, using defaults")
 		} catch {
 			Log.info(message: "config: unreadable (\(error)), using defaults")
+			keepUnreadable(file: Constants.configFile)
 		}
 		// Keys found elsewhere are adopted into the config, which is the only place they're read from.
 		if config.apiKeys[.openai] == nil {
@@ -170,6 +171,22 @@ extension Config {
 		}
 		config.save()  // writes back new defaults and the current shape
 		return config
+	}
+
+	/// Copies a config this version can't read (one from a newer build, say) aside, since the defaults are about to
+	/// be saved over it. Returns the copy, which keeps the original's permissions: it can hold API keys.
+	@discardableResult
+	static func keepUnreadable(file: URL, now: Date = Date()) -> URL? {
+		let name = "config-unreadable-\(Int(now.timeIntervalSince1970)).json"
+		let copy = file.deletingLastPathComponent().appendingPathComponent(name)
+		do {
+			try FileManager.default.copyItem(at: file, to: copy)
+			Log.info(message: "config: kept the unreadable one as \(name)")
+			return copy
+		} catch {
+			Log.info(message: "config: couldn't keep the unreadable one: \(error)")
+			return nil
+		}
 	}
 
 	/// Saves in the background; saves run in order, so the last write wins.
