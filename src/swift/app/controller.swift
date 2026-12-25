@@ -198,6 +198,7 @@ final class Controller {
 		// The brain doesn't need the mic: start it now rather than after a permission prompt is answered.
 		brain.start()
 		goIdle()
+		TextToSpeechProviders.warmUp(config: config)
 		Log.info(message: "bol: ready")
 		AVCaptureDevice.requestAccess(for: .audio) { isGranted in
 			DispatchQueue.main.async {
@@ -370,7 +371,10 @@ final class Controller {
 		if wasSilent != newConfig.isSilentMode { silentModeChanged() }
 		applyDucking(config: newConfig)
 		updateDucking()
-		if hasStarted { applyDictation(settings: newConfig.dictation) }
+		if hasStarted {
+			applyDictation(settings: newConfig.dictation)
+			TextToSpeechProviders.warmUp(config: newConfig)
+		}
 	}
 
 	/// Settings "Play Sample": speak without touching the conversation.

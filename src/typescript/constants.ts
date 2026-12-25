@@ -22,6 +22,8 @@ export const PROMPT_FILE = join(BOL_DIR, 'system_prompt.md')
 export const DEFAULT_PROMPT_FILE = join(BOL_DIR, 'default_system_prompt.md')
 // The user's own MCP servers (see mcp-config.ts); edited in Settings → Assistant or by hand.
 export const MCP_FILE = join(BOL_DIR, 'mcp.json')
+/** Claude Code settings for Bol's sessions only (see claude-settings.ts); optional, edited by hand. */
+export const CLAUDE_SETTINGS_FILE = join(BOL_DIR, 'claude-settings.json')
 /** Server names Bol registers itself; a custom server can't take them. */
 export const RESERVED_MCP_NAMES = ['bol']
 

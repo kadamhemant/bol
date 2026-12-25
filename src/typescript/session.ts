@@ -34,6 +34,7 @@ import {
 } from './tasks'
 import { lastActivity, makeThreadArchive } from './thread-archive'
 
+import { loadClaudeSettings } from './claude-settings'
 import { loadCustomServers, type CustomServers } from './mcp-config'
 import { emit, log } from './protocol'
 import { makeBolTools } from './screen'
@@ -189,7 +190,12 @@ class Conversation {
 
 	/** Runs until closed. Every event carries the conversation's job at the moment it's sent. */
 	async run({ origin }: { origin: Origin }) {
-		const [resume, prompt, custom] = await Promise.all([resumeId({ origin }), currentPrompt(), loadCustomServers()])
+		const [resume, prompt, custom, claudeSettings] = await Promise.all([
+			resumeId({ origin }),
+			currentPrompt(),
+			loadCustomServers(),
+			loadClaudeSettings(),
+		])
 		const append =
 			prompt +
 			SAFETY_PROMPT +
@@ -219,7 +225,7 @@ class Conversation {
 				...(this.taskName != null && origin.kind === 'fresh' ? { title: this.taskName } : {}),
 				// Claude Code's own memory system, pointed at a single global directory:
 				// MEMORY.md index is loaded each session; individual memories are read on demand.
-				settings: { autoMemoryEnabled: true, autoMemoryDirectory: MEMORY_DIR },
+				settings: { ...claudeSettings, autoMemoryEnabled: true, autoMemoryDirectory: MEMORY_DIR },
 				extraArgs: IS_CHROME_ENABLED ? { chrome: null } : {},
 				mcpServers: this.mcpServers({ custom }),
 				// No product telemetry / error reporting (Datadog etc.) from Bol's Claude process.

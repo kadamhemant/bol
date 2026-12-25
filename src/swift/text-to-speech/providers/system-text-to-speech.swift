@@ -21,15 +21,20 @@ struct SystemTextToSpeech: TextToSpeechProvider {
 		utterance.rate = 0.52
 		return AsyncThrowingStream { continuation in
 			let synthesizer = AVSpeechSynthesizer()
+			let end = SpeechEnd { continuation.finish() }
+			synthesizer.delegate = end
 			synthesizer.write(utterance) { buffer in
-				// An empty buffer marks the end.
+				// Older macOS versions mark the end with an empty buffer; newer ones only tell the delegate.
 				guard let pcm = buffer as? AVAudioPCMBuffer, pcm.frameLength > 0 else {
 					continuation.finish()
 					return
 				}
 				continuation.yield(pcm)
 			}
-			continuation.onTermination = { _ in synthesizer.stopSpeaking(at: .immediate) }
+			continuation.onTermination = { _ in
+				// The synthesizer holds its delegate weakly: keep it alive until the stream ends.
+				withExtendedLifetime(end) { _ = synthesizer.stopSpeaking(at: .immediate) }
+			}
 		}
 	}
 
@@ -83,4 +88,14 @@ struct SystemTextToSpeech: TextToSpeechProvider {
 		@unknown default: return ""
 		}
 	}
+}
+
+/// Reports that a synthesizer has produced all its audio, or was stopped.
+private final class SpeechEnd: NSObject, AVSpeechSynthesizerDelegate {
+	private let onEnd: () -> Void
+
+	init(onEnd: @escaping () -> Void) { self.onEnd = onEnd }
+
+	func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) { onEnd() }
+	func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didCancel utterance: AVSpeechUtterance) { onEnd() }
 }

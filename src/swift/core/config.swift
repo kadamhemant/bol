@@ -60,7 +60,8 @@ struct AcceptedTerms: Codable, Equatable {
 /// The frontier models Bol offers. A stored choice that isn't one of them (older builds offered
 /// Sonnet, Haiku and "Claude Code's default") becomes Opus.
 enum ClaudeModel: String, Codable, CaseIterable {
-	case opus = "claude-opus-5-5"
+	case opus = "claude-opus-5-6"
+	case opus55 = "claude-opus-5-5"
 	case fable = "claude-fable-5-2"
 
 	init(from decoder: Decoder) throws {
@@ -69,7 +70,8 @@ enum ClaudeModel: String, Codable, CaseIterable {
 
 	var title: String {
 		switch self {
-		case .opus: return "Claude Opus 5.5"
+		case .opus: return "Claude Opus 5.6"
+		case .opus55: return "Claude Opus 5.5"
 		case .fable: return "Claude Fable 5.2"
 		}
 	}
@@ -77,6 +79,7 @@ enum ClaudeModel: String, Codable, CaseIterable {
 	var subtitle: String {
 		switch self {
 		case .opus: return "Recommended: frontier capability at voice speed"
+		case .opus55: return "The previous Opus"
 		case .fable: return "Most capable, slower replies"
 		}
 	}
