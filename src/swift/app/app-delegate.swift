@@ -75,6 +75,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		let threads = ThreadsWindowController(
 			actions: ThreadsActions(
 				talk: { [weak controller] in controller?.talkNow() },
+				newConversation: { [weak controller] in
+					// As in the menu: the brain only runs once Bol has started.
+					guard let controller, controller.state != .starting else { return }
+					controller.newConversation()
+				},
 				continueThread: { [weak controller] id in controller?.continueConversation(sessionId: id) },
 				messageTask: { [weak controller] id, text in controller?.message(task: id, text: text) },
 				forgetThread: { [weak controller] id in controller?.brain.forget(thread: id) },
