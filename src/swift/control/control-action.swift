@@ -46,6 +46,39 @@ struct ControlAction: Decodable {
 	var actions: [ControlAction]?
 }
 
+/// A nil job belongs to the foreground. Its request number fences events already in the pipe on stop.
+struct ControlOwner: Decodable {
+	let job: String?
+	let threadId: String?
+	let seq: Int
+}
+
+/// Main-thread stops take effect even for messages that haven't made it out of the pipe yet.
+struct ControlStops {
+	var throughSeq = -1
+	var forgottenThreads = Set<String>()
+	/// Stop commands are acknowledged in order. A nil selection means all background tasks.
+	private var selections: [Set<String>?] = []
+
+	mutating func stop(jobs: [String]?) {
+		selections.append(jobs.map { Set($0) })
+	}
+
+	mutating func acknowledge() {
+		if !selections.isEmpty { selections.removeFirst() }
+	}
+
+	func contains(job: String) -> Bool {
+		selections.contains { $0?.contains(job) ?? true }
+	}
+
+	func contains(owner: ControlOwner) -> Bool {
+		if let id = owner.threadId, forgottenThreads.contains(id) { return true }
+		if let job = owner.job { return contains(job: job) }
+		return owner.seq <= throughSeq
+	}
+}
+
 struct ControlResult {
 	var text: String
 	var isError = false

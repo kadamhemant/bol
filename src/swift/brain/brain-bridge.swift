@@ -1,7 +1,7 @@
 import Foundation
 
 /// Runs the bundled brain (Claude Agent SDK) and exchanges JSON lines with it.
-/// The protocol mirrors brain/src/protocol.ts.
+/// The protocol mirrors src/typescript/protocol.ts.
 final class BrainBridge {
 	/// `job` is set when the event comes from a background job rather than the conversation.
 	enum Event {
@@ -10,13 +10,15 @@ final class BrainBridge {
 		/// A running task has something to tell the user before it's done.
 		case progress(text: String, job: String)
 		/// `isDelegated`: the thread's turn only handed the request to a task, so the reply is an acknowledgement.
-		case result(text: String, isError: Bool, job: String?, isDelegated: Bool)
+		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int? = nil)
 		/// The turn stopped by an interrupt has ended; it carries no answer.
-		case interrupted
+		case interrupted(seq: Int)
 		/// The conversation has nothing left to do, as of request number `seq`.
 		case idle(seq: Int)
 		/// The brain wants the Mac operated (a click, a screenshot…); answer with `controlResult`.
-		case control(id: String, action: ControlAction)
+		case control(id: String, action: ControlAction, owner: ControlOwner)
+		case cancelControl(job: String?)
+		case tasksStopped
 		/// How the MCP servers are doing (sent as they connect, when mcp.json changes, or on request).
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
@@ -119,13 +121,16 @@ final class BrainBridge {
 		process.standardOutput = outPipe
 		process.standardError = errPipe
 		// At end of file the handler is called again and again with no data, so it must remove itself.
-		outPipe.fileHandleForReading.readabilityHandler = { [weak self] handle in
+		outPipe.fileHandleForReading.readabilityHandler = { [weak self, weak process] handle in
 			let data = handle.availableData
 			guard !data.isEmpty else {
 				handle.readabilityHandler = nil
 				return
 			}
-			DispatchQueue.main.async { self?.consume(data: data) }
+			DispatchQueue.main.async {
+				guard let process, self?.process === process else { return }
+				self?.consume(data: data)
+			}
 		}
 		errPipe.fileHandleForReading.readabilityHandler = { handle in
 			let data = handle.availableData
@@ -149,6 +154,7 @@ final class BrainBridge {
 			Log.info(message: "brain: started \(executable.path)")
 		} catch {
 			Log.info(message: "brain: failed to start \(error)")
+			onEvent?(.result(text: "My brain failed to start.", isError: true, job: nil, isDelegated: false))
 		}
 	}
 
@@ -166,8 +172,8 @@ final class BrainBridge {
 
 	func restart() {
 		stop()
-		start()
 		onEvent?(.restarted)
+		start()
 	}
 
 	func stop() {
@@ -182,16 +188,22 @@ final class BrainBridge {
 	func say(text: String, seq: Int) { send(command: .say(text: text, seq: seq)) }
 	/// A follow-up for a task (from the Threads window); a finished task picks up its session again.
 	func message(task job: String, text: String) { send(command: .messageTask(job: job, text: text)) }
-	func stop(task job: String) { send(command: .stopTask(job: job)) }
+	func stopTasks(jobs: [String]?) { send(command: .stopTasks(jobs: jobs)) }
 	/// Starts an MCP server's sign-in; the brain opens its page in the browser.
 	func signIn(server name: String) { send(command: .mcpSignIn(name: name)) }
 	/// The user deleted this thread: the brain lets go of it and its tasks (a new one starts if it was current).
 	func forget(thread sessionId: String) { send(command: .forgetThread(sessionId: sessionId)) }
 	/// Asks for an `mcpStatus` event.
 	func requestMCPStatus() { send(command: .mcpStatus) }
-	func controlResult(id: String, result: ControlResult) {
-		send(command: .controlResult(id: id, text: result.text, isError: result.isError, images: result.imagePaths))
+	/// Result ids restart at c1 in every brain. Never send an old completion to its successor.
+	func controlReply(id: String) -> (ControlResult) -> Void {
+		{ [weak self, weak process] result in
+			guard let process, self?.process === process else { return }
+			self?.send(
+				command: .controlResult(id: id, text: result.text, isError: result.isError, images: result.imagePaths))
+		}
 	}
+
 	func interrupt() { send(command: .interrupt) }
 	func reset() { send(command: .reset) }
 	/// Makes an earlier thread the conversation again.
@@ -202,7 +214,7 @@ final class BrainBridge {
 	private enum Command: Encodable {
 		case say(text: String, seq: Int)
 		case messageTask(job: String, text: String)
-		case stopTask(job: String)
+		case stopTasks(jobs: [String]?)
 		case mcpSignIn(name: String)
 		case forgetThread(sessionId: String)
 		case interrupt
@@ -212,7 +224,7 @@ final class BrainBridge {
 		case mcpStatus
 
 		private enum Key: String, CodingKey {
-			case type, text, job, seq, id, isError, images, sessionId, name
+			case type, text, job, jobs, seq, id, isError, images, sessionId, name
 		}
 
 		func encode(to encoder: Encoder) throws {
@@ -226,9 +238,9 @@ final class BrainBridge {
 				try container.encode("messageTask", forKey: .type)
 				try container.encode(job, forKey: .job)
 				try container.encode(text, forKey: .text)
-			case .stopTask(let job):
-				try container.encode("stopTask", forKey: .type)
-				try container.encode(job, forKey: .job)
+			case .stopTasks(let jobs):
+				try container.encode("stopTasks", forKey: .type)
+				try container.encodeIfPresent(jobs, forKey: .jobs)
 			case .mcpSignIn(let name):
 				try container.encode("mcpSignIn", forKey: .type)
 				try container.encode(name, forKey: .name)
@@ -260,10 +272,12 @@ final class BrainBridge {
 		case tool(name: String, summary: String, job: String?)
 		case progress(text: String, job: String)
 		case text(String)
-		case result(text: String, isError: Bool, job: String?, isDelegated: Bool)
-		case interrupted
+		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int)
+		case interrupted(seq: Int)
 		case idle(seq: Int)
-		case control(id: String, action: ControlAction)
+		case control(id: String, action: ControlAction, owner: ControlOwner)
+		case cancelControl(job: String?)
+		case tasksStopped
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
 		case task(job: String, name: String, status: TaskStatus)
@@ -273,7 +287,8 @@ final class BrainBridge {
 		case log(String)
 
 		private enum Kind: String, Decodable {
-			case ready, tool, progress, text, result, idle, control, mcpStatus, screen, task, skills, mcpSignIn,
+			case ready, tool, progress, text, result, idle, control, cancelControl, tasksStopped, mcpStatus, screen,
+				task, skills, mcpSignIn,
 				mcpSignInDone, log
 		}
 		private enum Key: String, CodingKey {
@@ -297,11 +312,12 @@ final class BrainBridge {
 					text: try c.decode(String.self, forKey: .text), job: try c.decode(String.self, forKey: .job))
 			case .text: self = .text(try c.decode(String.self, forKey: .text))
 			case .result where try c.decodeIfPresent(Bool.self, forKey: .isInterrupted) == true:
-				self = .interrupted
+				self = .interrupted(seq: try c.decode(Int.self, forKey: .seq))
 			case .result:
 				self = .result(
 					text: try c.decode(String.self, forKey: .text), isError: try c.decode(Bool.self, forKey: .isError),
-					job: job, isDelegated: try c.decodeIfPresent(Bool.self, forKey: .isDelegated) ?? false)
+					job: job, isDelegated: try c.decodeIfPresent(Bool.self, forKey: .isDelegated) ?? false,
+					seq: try c.decode(Int.self, forKey: .seq))
 			case .idle: self = .idle(seq: try c.decode(Int.self, forKey: .seq))
 			case .mcpStatus:
 				self = .mcpStatus(
@@ -311,7 +327,9 @@ final class BrainBridge {
 			case .control:
 				self = .control(
 					id: try c.decode(String.self, forKey: .id),
-					action: try c.decode(ControlAction.self, forKey: .action))
+					action: try c.decode(ControlAction.self, forKey: .action), owner: try ControlOwner(from: decoder))
+			case .tasksStopped: self = .tasksStopped
+			case .cancelControl: self = .cancelControl(job: job)
 			case .screen: self = .screen(reason: try c.decode(String.self, forKey: .reason), job: job)
 			case .task:
 				self = .task(
@@ -359,11 +377,13 @@ final class BrainBridge {
 		case .tool(let name, let summary, let job): onEvent?(.tool(name: name, summary: summary, job: job))
 		case .progress(let text, let job): onEvent?(.progress(text: text, job: job))
 		case .text: break  // interim narration; only the final result is spoken
-		case .result(let text, let isError, let job, let isDelegated):
-			onEvent?(.result(text: text, isError: isError, job: job, isDelegated: isDelegated))
-		case .interrupted: onEvent?(.interrupted)
+		case .result(let text, let isError, let job, let isDelegated, let seq):
+			onEvent?(.result(text: text, isError: isError, job: job, isDelegated: isDelegated, seq: seq))
+		case .interrupted(let seq): onEvent?(.interrupted(seq: seq))
 		case .idle(let seq): onEvent?(.idle(seq: seq))
-		case .control(let id, let action): onEvent?(.control(id: id, action: action))
+		case .control(let id, let action, let owner): onEvent?(.control(id: id, action: action, owner: owner))
+		case .tasksStopped: onEvent?(.tasksStopped)
+		case .cancelControl(let job): onEvent?(.cancelControl(job: job))
 		case .mcpStatus(let report): onEvent?(.mcpStatus(report))
 		case .task(let job, let name, let status): onEvent?(.task(job: job, name: name, status: status))
 		case .skills(let skills): onEvent?(.skills(skills))

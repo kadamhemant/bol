@@ -21,10 +21,13 @@ const TaskRecordSchema = z.object({
 	at: z.string(),
 })
 
-export async function recordTask(record: TaskRecord) {
-	await appendFile(TASKS_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }).catch((e) =>
-		log({ msg: `tasks index: ${e}` }),
-	)
+// A task and its parent can receive their session ids concurrently. The latest binding must win.
+let writing = Promise.resolve()
+export function recordTask(record: TaskRecord) {
+	writing = writing
+		.then(() => appendFile(TASKS_FILE, JSON.stringify(record) + '\n', { mode: 0o600 }))
+		.catch((e) => log({ msg: `tasks index: ${e}` }))
+	return writing
 }
 
 /** A task deleted with its thread (the app appends these): earlier lines for it no longer count. */
@@ -62,7 +65,7 @@ export type ThreadHandlers = {
 const asText = (text: string) => ({ content: [{ type: 'text' as const, text }] })
 
 /** The thread's own tools: tasks, and signing in to MCP servers. */
-export function makeThreadTools({ handlers }: { handlers: ThreadHandlers }) {
+export function makeThreadTools({ handlers, signal }: { handlers: ThreadHandlers; signal: AbortSignal }) {
 	return [
 		tool(
 			'start_task',
@@ -82,7 +85,10 @@ export function makeThreadTools({ handlers }: { handlers: ThreadHandlers }) {
 						"Self-contained instructions: the goal, the user's words, every detail, path and preference it needs",
 					),
 			},
-			async ({ name, brief }) => asText(await handlers.start({ name, brief })),
+			async ({ name, brief }) => {
+				signal.throwIfAborted()
+				return asText(await handlers.start({ name, brief }))
+			},
 		),
 		tool(
 			'message_task',
@@ -91,19 +97,32 @@ export function makeThreadTools({ handlers }: { handlers: ThreadHandlers }) {
 				name: z.string().describe("The task's name (as list_tasks shows it)"),
 				text: z.string().min(1).describe('The message, self-contained'),
 			},
-			async ({ name, text }) => asText(await handlers.message({ name, text })),
+			async ({ name, text }) => {
+				signal.throwIfAborted()
+				return asText(await handlers.message({ name, text }))
+			},
 		),
-		tool('list_tasks', "List this conversation's tasks: name, status and latest result.", {}, async () =>
-			asText(await handlers.list()),
-		),
-		tool('stop_task', 'Stop a running task.', { name: z.string().describe("The task's name") }, async ({ name }) =>
-			asText(await handlers.stop({ name })),
+		tool('list_tasks', "List this conversation's tasks: name, status and latest result.", {}, async () => {
+			signal.throwIfAborted()
+			return asText(await handlers.list())
+		}),
+		tool(
+			'stop_task',
+			'Stop a running task.',
+			{ name: z.string().describe("The task's name") },
+			async ({ name }) => {
+				signal.throwIfAborted()
+				return asText(await handlers.stop({ name }))
+			},
 		),
 		tool(
 			'sign_in_to_server',
 			"Sign the user in to an MCP server or connector that needs it (its tools fail with an authorization error, or the user asks): opens the server's sign-in page in their browser, and it connects once they finish there.",
 			{ server: z.string().describe("The MCP server's name, as its tools show it (mcp__<server>__…)") },
-			async ({ server }) => asText(await handlers.signIn({ server })),
+			async ({ server }) => {
+				signal.throwIfAborted()
+				return asText(await handlers.signIn({ server }))
+			},
 		),
 	]
 }

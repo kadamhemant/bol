@@ -1,14 +1,15 @@
 // JSON-lines protocol between the Swift app and this process.
 //
 // stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text} | {type:"stopTask", job}
+//                    | {type:"stopTasks", jobs?}: stop selected jobs (default all), acknowledged with {type:"tasksStopped"}
 //                    | {type:"interrupt"} | {type:"reset"} | {type:"continue", sessionId}
 //                    | {type:"mcpSignIn", name}
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
-//                    | {type:"result", text, isError, isInterrupted?, isDelegated?}
+//                    | {type:"result", text, isError, seq, isInterrupted?, isDelegated?}
 //                    | {type:"progress", job, text}: a running task has something to tell the user
 //                    | {type:"screen", reason} | {type:"log", msg}
-//                    | {type:"idle", seq} | {type:"control", id, action}
+//                    | {type:"idle", seq} | {type:"control", id, action, job, threadId, seq} | {type:"cancelControl", job?}
 //                    | {type:"mcpStatus", servers: [{name, status, error, source, tools}], problems: [{name, error}]}
 //                    | {type:"task", job, name, status, sessionId}: a task started, was messaged, finished or stopped
 //                    | {type:"skills", skills: [{name, description, argumentHint}]}: the skills Bol can use
@@ -17,6 +18,8 @@
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
 // {type:"controlResult", id, text, isError, images} on stdin, `images` being JPEG paths to attach.
+// A missing/null job identifies the foreground. cancelControl retires all preceding controls for
+// that owner. A foreground result or control carries its request sequence to fence late events.
 // tool, text, result and screen carry `job` (the task id) when they come from a task.
 // `isDelegated`: the thread's turn only handed the request to a task, so its reply is an acknowledgement.
 // `idle` means the thread has nothing left to do (queued requests included); `seq` is the
@@ -27,6 +30,7 @@ import { z } from 'zod'
 export const Command = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('say'), text: z.string(), seq: z.number().optional() }),
 	z.object({ type: z.literal('messageTask'), job: z.string(), text: z.string().min(1) }),
+	z.object({ type: z.literal('stopTasks'), jobs: z.array(z.string()).optional() }),
 	z.object({ type: z.literal('stopTask'), job: z.string() }),
 	z.object({ type: z.literal('interrupt') }),
 	z.object({ type: z.literal('reset') }),

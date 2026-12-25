@@ -89,3 +89,115 @@ import Testing
 		#expect(throws: (any Error).self) { try decode(json: #"{"name":"format_disk"}"#) }
 	}
 }
+
+@MainActor
+@Suite struct ControlCancellationTests {
+	private let task = ControlOwner(job: "one", threadId: "a", seq: 0)
+	private let other = ControlOwner(job: "two", threadId: "b", seq: 0)
+	private let foreground = ControlOwner(job: nil, threadId: "a", seq: 1)
+
+	/// Enqueue immediately, then inspect completions in order. No event ever goes to the Mac.
+	private func enqueue(_ action: ControlAction, on computer: ComputerControl, owner: ControlOwner) async
+		-> ControlResult
+	{
+		await withCheckedContinuation { reply in
+			computer.perform(action: action, owner: owner) { reply.resume(returning: $0) }
+		}
+	}
+
+	@Test func stopsRunningBatchAndQueuedActionsForOneOwner() async {
+		let computer = ComputerControl(sendEvent: { _ in Issue.record("Unexpected input") }, isTrusted: { true })
+		let wait = ControlAction(name: .wait, duration: 0)
+		let batch = ControlAction(
+			name: .batch,
+			actions: [
+				ControlAction(name: .wait, duration: 10), ControlAction(name: .type, text: "never"),
+				ControlAction(name: .key, text: "return"),
+			])
+		let results = AsyncStream<ControlResult> { stream in
+			for (action, owner) in [(batch, task), (wait, other), (wait, task), (wait, foreground)] {
+				computer.perform(action: action, owner: owner) { stream.yield($0) }
+			}
+		}
+		try? await Task.sleep(for: .milliseconds(40))
+		computer.cancel(job: task.job)
+		var errors: [Bool] = []
+		for await result in results.prefix(4) { errors.append(result.isError) }
+		#expect(errors == [true, false, true, false])
+		let reopened = await enqueue(wait, on: computer, owner: task)
+		#expect(!reopened.isError)
+	}
+
+	@Test func releasesOnlyTheOwnersHeldMouseButton() async {
+		var events: [CGEventType] = []
+		let computer = ComputerControl(sendEvent: { events.append($0.type) }, isTrusted: { true })
+		let down = await enqueue(ControlAction(name: .leftMouseDown), on: computer, owner: task)
+		#expect(!down.isError)
+		computer.cancel(job: other.job)
+		computer.cancel(job: nil)
+		#expect(events == [.leftMouseDown])
+		computer.cancel(threadId: "a")
+		computer.cancel()
+		#expect(events == [.leftMouseDown, .leftMouseUp])
+	}
+
+	@Test func stopsBetweenTextChunksBeforeReturn() async {
+		let (events, stream) = AsyncStream<CGEventType>.makeStream()
+		let computer = ComputerControl(sendEvent: { stream.yield($0.type) }, isTrusted: { true })
+		let text = String(repeating: "x", count: 1600) + "\n"
+		let result = Task {
+			await enqueue(ControlAction(name: .type, text: text), on: computer, owner: foreground)
+		}
+		var iterator = events.makeAsyncIterator()
+		#expect(await iterator.next() == .keyDown)
+		computer.cancel()
+		#expect(await result.value.isError)
+		stream.finish()
+		var remaining: [CGEventType] = []
+		while let event = await iterator.next() { remaining.append(event) }
+		#expect(remaining.last == .keyUp)
+		#expect(remaining.count < 200)
+	}
+
+	@Test func interruptsHeldKeyAndReleasesModifiers() async {
+		let (events, stream) = AsyncStream<CGEventType>.makeStream()
+		let computer = ComputerControl(sendEvent: { stream.yield($0.type) }, isTrusted: { true })
+		let result = Task {
+			await enqueue(ControlAction(name: .holdKey, text: "shift+a", duration: 10), on: computer, owner: task)
+		}
+		var iterator = events.makeAsyncIterator()
+		#expect(await iterator.next() == .flagsChanged)
+		#expect(await iterator.next() == .keyDown)
+		computer.cancelTasks()
+		#expect(await result.value.isError)
+		stream.finish()
+		#expect(await iterator.next() == .keyUp)
+		#expect(await iterator.next() == .flagsChanged)
+		#expect(await iterator.next() == nil)
+	}
+}
+
+@Suite struct ControlStopTests {
+	@Test func rejectsLateControlsWithoutCancellingOtherOwners() throws {
+		let owner = try JSONDecoder().decode(
+			ControlOwner.self, from: Data(#"{"job":"one","threadId":"A","seq":0}"#.utf8))
+		let other = ControlOwner(job: "two", threadId: "B", seq: 0)
+		let foreground = ControlOwner(job: nil, threadId: "B", seq: 2)
+		var stops = ControlStops()
+		stops.stop(jobs: ["one"])
+		#expect(stops.contains(owner: owner))
+		#expect(!stops.contains(owner: other))
+		#expect(!stops.contains(owner: foreground))
+		stops.throughSeq = 2
+		#expect(stops.contains(owner: foreground))
+		#expect(!stops.contains(owner: ControlOwner(job: nil, threadId: "B", seq: 3)))
+		stops.stop(jobs: nil)
+		stops.acknowledge()
+		#expect(stops.contains(owner: other))
+		stops.acknowledge()
+		#expect(!stops.contains(owner: owner))
+		stops.forgottenThreads.insert("A")
+		#expect(stops.contains(owner: owner))
+		#expect(!stops.contains(owner: other))
+	}
+}

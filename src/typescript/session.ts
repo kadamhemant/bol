@@ -2,7 +2,7 @@
 // restarts, left behind after a day idle), plus tasks: named sessions the thread starts for real work
 // (see tasks.ts), each running on its own and messageable later.
 
-import { query, type Query, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { query, type Query, type SDKResultMessage, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
 import { appendFile, readFile, writeFile } from 'node:fs/promises'
 import { homedir } from 'node:os'
 import {
@@ -44,9 +44,11 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 	private items: SDKUserMessage[] = []
 	private waiter: ((r: IteratorResult<SDKUserMessage>) => void) | null = null
 	private isClosed = false
-	push({ text }: { text: string }) {
+	push({ text, uuid }: { text: string; uuid?: SDKUserMessage['uuid'] }) {
+		if (this.isClosed) return
 		const msg: SDKUserMessage = {
 			type: 'user',
+			uuid,
 			message: { role: 'user', content: text },
 			parent_tool_use_id: null,
 		}
@@ -58,6 +60,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 	}
 	close() {
 		this.isClosed = true
+		this.items = []
 		if (this.waiter != null) {
 			const w = this.waiter
 			this.waiter = null
@@ -80,11 +83,7 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
  * How a conversation starts: fresh, resuming the saved thread (unless it's been idle a day), continuing a
  * thread picked in the Threads window, or reopening a finished task's session to message it.
  */
-type Origin =
-	| { kind: 'fresh' }
-	| { kind: 'resume' }
-	| { kind: 'continue'; sessionId: string }
-	| { kind: 'reopen'; sessionId: string }
+type Origin = { kind: 'fresh' } | { kind: 'continue'; sessionId: string } | { kind: 'reopen'; sessionId: string }
 
 /** Tools that hand the request to a task: the thread's reply after them is just "on it". */
 const TASK_HANDOFF_TOOLS = ['mcp__bol__start_task', 'mcp__bol__message_task']
@@ -92,27 +91,40 @@ const TASK_HANDOFF_TOOLS = ['mcp__bol__start_task', 'mcp__bol__message_task']
 /** Mirrors every transcript to ~/.bol/threads and resumes from there. */
 const archive = makeThreadArchive()
 
+/** One logical thread survives replacement SDK queries. Fresh threads never share a null identity. */
+type Thread = { id: string | null; notes: string[] }
+const threads = new Map<string, Thread>()
+function threadFor({ id }: { id: string | null }): Thread {
+	if (id == null) return { id, notes: [] }
+	const thread = threads.get(id) ?? { id, notes: [] }
+	threads.set(id, thread)
+	return thread
+}
+let activeThread = threadFor({ id: null })
+
+type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; seq: number }
+
 /** One SDK query: the thread (`job` null), or a task (`job` is its task id). */
 class Conversation {
-	input = new InputQueue()
-	/** What was last sent, so it can be replayed if the saved session turns out to be gone. */
-	private lastInput: string | null = null
+	private input = new InputQueue()
+	private pending: Request[] = []
+	/** Only inputs already present at the result can have folded into that turn. */
+	private lastResult: { isError: boolean; seq: number; possiblyFolded: number } | null = null
 	readonly job: string | null
 	/** Set for a task: its name. */
 	readonly taskName: string | null
 	sessionId: string | null = null
 	/** When the conversation last did anything (epoch ms), for the one-day idle rule. */
 	lastActivityAt = Date.now()
-	/** The request being worked on, or null when idle. */
-	request: string | null = null
+	get isBusy() {
+		return this.pending.length > 0 || this.lastResult != null || this.isIdleCompacting || this.liveTaskCount > 0
+	}
 	private query: Query | null = null
 	private isClosed = false
 	/** Aborted on close, to stop a Codex run this task is waiting for. */
-	private readonly closing = new AbortController()
+	private closing = new AbortController()
 	/** Bol's own tools, kept so the server set can be replaced live without recreating them. */
-	private readonly bolTools: ReturnType<typeof makeBolTools>
-	/** Requests sent but not yet answered: a task stays open while more are queued. */
-	private unanswered = 0
+	private bolTools: ReturnType<typeof makeBolTools>
 	/** This turn handed work to a task, so its reply is only an acknowledgement. */
 	private hasDelegated = false
 	/** What the model has said since its last tool call this turn; together they are the answer. */
@@ -121,12 +133,10 @@ class Conversation {
 	private seq = 0
 	/** Whether this Claude Code reports session state; older ones don't, and a result then means idle. */
 	private hasStateEvents = false
-	/** An interrupt was sent: the failed result that follows belongs to the stopped turn. */
-	private isInterrupting = false
 	/** Claude Code's own background tasks (long shell commands it moved aside) still running. */
 	private liveTaskCount = 0
 	/** A job's interim reply while its tasks still run ("still searching…"), delivered if nothing newer comes. */
-	private heldResult: { text: string; isError: boolean } | null = null
+	private heldResult: { text: string; isError: boolean; result?: SDKResultMessage } | null = null
 	private heldTimer: ReturnType<typeof setTimeout> | null = null
 	/** This turn's API call was rejected for auth (e.g. another Claude Code rotated the shared login). */
 	private isAuthFailed = false
@@ -143,12 +153,23 @@ class Conversation {
 	constructor({ job, taskName }: { job: string | null; taskName: string | null }) {
 		this.job = job
 		this.taskName = taskName
-		this.bolTools = makeBolTools({
+		this.bolTools = this.makeTools()
+	}
+
+	private makeTools() {
+		const { signal } = this.closing
+		return makeBolTools({
+			owner: () => ({
+				job: this.job,
+				threadId: this.job == null ? activeThread.id : (tasks.get(this.job)?.thread.id ?? null),
+				seq: this.seq,
+				signal,
+			}),
 			onScreen: ({ reason }) => this.emit({ type: 'screen', reason }),
 			// Only the thread starts tasks; a task does its own work, and says how it's going.
 			extraTools:
-				taskName == null
-					? makeThreadTools({ handlers: threadHandlers })
+				this.taskName == null
+					? makeThreadTools({ handlers: threadHandlers, signal })
 					: [
 							makeProgressTool({ onProgress: ({ text }) => this.reportProgress({ text }) }),
 							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal: this.closing.signal })] : []),
@@ -159,39 +180,42 @@ class Conversation {
 	/** `context` is sent ahead of the request (notes about background work) but isn't part of it. */
 	say({ text, context, seq }: { text: string; context: string[]; seq: number }) {
 		this.cancelIdleCompact()
-		this.request = text
 		this.seq = seq
-		this.unanswered += 1
-		this.lastInput = [...context, text].join('\n\n')
-		this.input.push({ text: this.lastInput })
+		const request = { uuid: crypto.randomUUID(), text, input: [...context, text].join('\n\n'), seq }
+		this.pending.push(request)
+		// A user message must never be folded into the silent /compact turn.
+		if (!this.isIdleCompacting) this.input.push({ text: request.input, uuid: request.uuid })
 	}
 
-	async interrupt() {
-		if (this.request == null) return
-		this.isInterrupting = true
-		await this.query?.interrupt()
+	interrupt() {
+		// Query.interrupt() leaves still_queued messages runnable, even some already dequeued.
+		// Retire this process synchronously. A later say resumes the transcript on a new query.
+		void this.query?.interrupt().catch(() => {})
+		this.close()
+		emit({ type: 'result', seq: this.seq, text: '', isError: true, isInterrupted: true })
 	}
 
-	/** More requests are waiting for an answer. */
-	get hasQueued(): boolean {
-		return this.unanswered > 0
+	private closeQuery() {
+		this.closing.abort()
+		this.emit({ type: 'cancelControl' })
+		this.input.close()
+		try {
+			this.query?.close()
+		} catch {}
+		this.query = null
 	}
 
 	close() {
+		if (this.isClosed) return
 		this.isClosed = true
-		this.closing.abort()
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.cancelIdleCompact()
-		try {
-			this.input.close()
-			this.query?.close()
-		} catch {}
+		this.closeQuery()
 	}
 
-	/** Runs until closed. Every event carries the conversation's job at the moment it's sent. */
-	async run({ origin }: { origin: Origin }) {
-		const [resume, prompt, custom, claudeSettings] = await Promise.all([
-			resumeId({ origin }),
+	private async start({ origin }: { origin: Origin }) {
+		const resume = origin.kind === 'fresh' ? undefined : origin.sessionId
+		const [prompt, custom, claudeSettings] = await Promise.all([
 			currentPrompt(),
 			loadCustomServers(),
 			loadClaudeSettings(),
@@ -202,9 +226,6 @@ class Conversation {
 			(this.taskName == null
 				? THREAD_TASK_PROMPT + (IS_CODEX_ENABLED ? THREAD_CODEX_PROMPT : '')
 				: taskPrompt({ name: this.taskName }))
-		if (origin.kind === 'resume' && resume != null) {
-			this.lastActivityAt = (await lastActivity({ sessionId: resume }))?.getTime() ?? Date.now()
-		}
 		if (this.isClosed) return
 		const q = query({
 			prompt: this.input,
@@ -243,7 +264,15 @@ class Conversation {
 		// Control requests are answered before the first turn, so Settings lists skills right away.
 		if (this.job == null) void this.reportSkills()
 
+		return { q, custom }
+	}
+
+	/** Runs until closed. Every event carries the conversation's job at the moment it's sent. */
+	async run({ origin }: { origin: Origin }) {
 		try {
+			const started = await this.start({ origin })
+			if (started == null) return
+			const { q, custom } = started
 			for await (const m of q) {
 				if (this.isClosed) break
 				this.lastActivityAt = Date.now()
@@ -265,7 +294,7 @@ class Conversation {
 						if (m.subtype === 'session_state_changed') {
 							// The authoritative "nothing left to do", unlike a result, which queued requests follow.
 							this.hasStateEvents = true
-							if (m.state === 'idle' && this.job == null) emit({ type: 'idle', seq: this.seq })
+							if (m.state === 'idle') this.idle()
 							break
 						}
 						if (m.subtype === 'init') {
@@ -273,7 +302,7 @@ class Conversation {
 							if (this.sessionId === m.session_id) break
 							this.sessionId = m.session_id
 							if (this.job == null) {
-								await writeFile(SESSION_FILE, m.session_id)
+								bindThread({ id: m.session_id })
 								await recordThread({ sessionId: m.session_id })
 							} else {
 								await taskSessionStarted({ taskId: this.job, sessionId: m.session_id })
@@ -344,23 +373,11 @@ class Conversation {
 							})
 						if (this.isIdleCompacting) {
 							this.isIdleCompacting = false
+							for (const request of this.pending)
+								this.input.push({ text: request.input, uuid: request.uuid })
 							this.answerParts = []
 							if (!isSuccess || m.is_error) log({ msg: `idle compaction failed: ${m.subtype}` })
 							break
-						}
-						if (this.isInterrupting) {
-							this.isInterrupting = false
-							if (!isSuccess) {
-								this.answerParts = []
-								// The stopped turn's leftover: never an answer to whatever was asked next.
-								this.emit({
-									type: 'result',
-									text: '',
-									isError: true,
-									isInterrupted: true,
-								})
-								break
-							}
 						}
 						// The SDK's result is only the last thing said. When the model answers and then adds to
 						// or corrects itself in a second message, the whole answer is both.
@@ -380,13 +397,16 @@ class Conversation {
 								msg: `auth failed${this.job == null ? '' : ` (job ${this.job})`}: ${text}; restarting Claude Code`,
 							})
 							this.hasRetriedAuth = true
-							await this.restartResumed({ sessionId: this.sessionId })
+							await this.restart({
+								origin: { kind: this.job == null ? 'continue' : 'reopen', sessionId: this.sessionId },
+							})
 							return
 						}
 						if (isAuthFailed) {
 							log({ msg: `auth failed again${this.job == null ? '' : ` (job ${this.job})`}: ${text}` })
 							this.hasRetriedAuth = false
 							this.finished({
+								result: m,
 								text: "I'm signed out of Claude. Run claude, then /login, in a terminal and ask me again.",
 								isError: true,
 							})
@@ -401,12 +421,12 @@ class Conversation {
 						) {
 							// Claude Code deleted the transcript (cleanupPeriodDays): start over instead of failing forever.
 							log({
-								msg: `session ${resume} is gone${this.job == null ? '' : ` (job ${this.job})`}, starting fresh`,
+								msg: `session ${origin.sessionId} is gone${this.job == null ? '' : ` (job ${this.job})`}, starting fresh`,
 							})
-							await this.restartFresh()
+							await this.restart({ origin: { kind: 'fresh' } })
 							return
 						}
-						this.finished({ text, isError: !isSuccess || m.is_error })
+						this.finished({ text, isError: !isSuccess || m.is_error, result: m })
 						break
 					}
 					case 'user':
@@ -422,44 +442,40 @@ class Conversation {
 						exhaustiveGuard(m)
 				}
 			}
-		} catch (e: any) {
-			if (
-				!this.isClosed &&
-				this.sessionId == null &&
-				origin.kind !== 'fresh' &&
-				isMissingSession({ text: String(e?.message ?? e) })
-			) {
-				log({
-					msg: `session ${resume} is gone${this.job == null ? '' : ` (job ${this.job})`}, starting fresh`,
-				})
-				await this.restartFresh()
+			if (!this.isClosed) throw new Error('Claude session ended unexpectedly')
+		} catch (e) {
+			if (this.isClosed) return
+			if (this.sessionId == null && origin.kind !== 'fresh' && isMissingSession({ text: String(e) })) {
+				await this.restart({ origin: { kind: 'fresh' } })
 				return
 			}
-			if (!this.isClosed) {
-				log({
-					msg: `session error${this.job == null ? '' : ` (job ${this.job})`}: ${e?.stack ?? e}`,
-				})
-				this.finished({
-					text: 'Sorry, my connection to Claude failed.',
-					isError: true,
-				})
-				if (this.job == null && this.hasStateEvents) emit({ type: 'idle', seq: this.seq }) // the session is gone
-				if (this.job == null && foreground === this) foreground = null
+			log({ msg: `session error${this.job == null ? '' : ` (job ${this.job})`}: ${e}` })
+			this.isIdleCompacting = false
+			this.finished({ text: 'Sorry, my connection to Claude failed.', isError: true })
+			if (this.job == null && foreground === this) {
+				this.close()
+				foreground = null
+				if (this.hasStateEvents) emit({ type: 'idle', seq: this.seq })
 			}
 		}
 	}
 
-	/** Replays the pending request on a brand-new session, dropping the dead saved id. */
-	private async restartFresh() {
-		const pending = this.lastInput
-		try {
-			this.query?.close()
-		} catch {}
-		this.query = null
+	/** Replace a failed process, preserving every input still owed an answer. */
+	private async restart({ origin }: { origin: Origin }) {
+		this.closeQuery()
+		this.closing = new AbortController()
+		this.bolTools = this.makeTools()
 		this.input = new InputQueue()
-		if (pending != null) this.input.push({ text: pending })
-		if (this.job == null) await writeFile(SESSION_FILE, '').catch(() => {})
-		await this.run({ origin: { kind: 'fresh' } })
+		this.hasStateEvents = false
+		this.lastResult = null
+		this.heldResult = null
+		if (this.heldTimer != null) clearTimeout(this.heldTimer)
+		this.heldTimer = null
+		this.hasDelegated = false
+		this.liveTaskCount = 0
+		this.sessionId = null
+		for (const request of this.pending) this.input.push({ text: request.input, uuid: request.uuid })
+		await this.run({ origin })
 	}
 
 	/**
@@ -473,7 +489,7 @@ class Conversation {
 		if (this.contextTokens < IDLE_COMPACT_MIN_TOKENS) return
 		this.idleCompactTimer = setTimeout(() => {
 			this.idleCompactTimer = null
-			if (this.isClosed || this.request != null || this.unanswered > 0 || this.liveTaskCount > 0) return
+			if (this.isClosed || this.isBusy) return
 			log({
 				msg: `idle ${Math.round(IDLE_COMPACT_AFTER_MS / 60_000)}m with ${this.contextTokens} tokens, compacting before the cache expires`,
 			})
@@ -485,18 +501,6 @@ class Conversation {
 	private cancelIdleCompact() {
 		if (this.idleCompactTimer != null) clearTimeout(this.idleCompactTimer)
 		this.idleCompactTimer = null
-	}
-
-	/** Replays the pending request in a new Claude Code process that resumes this same session. */
-	private async restartResumed({ sessionId }: { sessionId: string }) {
-		const pending = this.lastInput
-		try {
-			this.query?.close()
-		} catch {}
-		this.query = null
-		this.input = new InputQueue()
-		if (pending != null) this.input.push({ text: pending })
-		await this.run({ origin: this.job == null ? { kind: 'continue', sessionId } : { kind: 'reopen', sessionId } })
 	}
 
 	/** The user's servers plus Bol's own, which always keeps its name. */
@@ -586,10 +590,10 @@ class Conversation {
 		}, 60_000)
 	}
 
-	private finished({ text, isError }: { text: string; isError: boolean }) {
+	private finished({ text, isError, result }: { text: string; isError: boolean; result?: SDKResultMessage }) {
 		if (this.job != null && this.liveTaskCount > 0 && !isError) {
 			// Claude Code is still running a command it moved aside; its real answer comes later.
-			this.heldResult = { text, isError }
+			this.heldResult = { text, isError, result }
 			log({
 				msg: `job ${this.job}: interim reply while ${this.liveTaskCount} task(s) run: ${text.slice(0, 120)}`,
 			})
@@ -598,33 +602,48 @@ class Conversation {
 		this.heldResult = null
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.heldTimer = null
-		const request = this.request
-		this.request = null
-		this.unanswered = Math.max(0, this.unanswered - 1)
+		// Modern CLIs identify the inputs consumed together. Older ones answer in order,
+		// and may fold remaining inputs into this answer without a separate result.
+		const last = result?.user_message_uuids?.at(-1) ?? result?.user_message_uuid
+		const index = this.pending.findIndex((request) => request.uuid === last)
+		// A lost connection (no SDK result) ends the entire queue.
+		const answered = this.pending.splice(0, result == null ? this.pending.length : Math.max(1, index + 1))
+		const seq = answered.at(-1)?.seq ?? this.seq
+		const possiblyFolded = result?.user_message_uuids == null ? this.pending.length : 0
+		this.lastResult = { isError, seq, possiblyFolded }
 		const isDelegated = this.hasDelegated
 		this.hasDelegated = false
-		this.emit({ type: 'result', text, isError, ...(isDelegated ? { isDelegated: true } : {}) })
+		this.emit({ type: 'result', seq, text, isError, ...(isDelegated ? { isDelegated: true } : {}) })
 		if (this.job == null) {
-			this.armIdleCompact()
-
-			if (!this.hasStateEvents) emit({ type: 'idle', seq: this.seq })
+			if (!this.hasStateEvents && this.pending.length === 0) this.idle()
 			return
 		}
-		taskFinished({ conversation: this, text, isError, request })
+		taskFinished({ conversation: this, text, isError, request: answered.map((r) => r.text).join('\n') })
+		if (this.pending.length === 0) finishTaskSession({ conversation: this, isError })
+	}
+
+	private idle() {
+		if (this.lastResult == null || this.heldResult != null || this.isIdleCompacting) return
+		const { isError, seq, possiblyFolded } = this.lastResult
+		this.lastResult = null
+		const folded = this.pending.splice(0, possiblyFolded)
+		if (this.pending.length > 0) return
+		if (this.job == null) {
+			this.armIdleCompact()
+			emit({ type: 'idle', seq: folded.at(-1)?.seq ?? seq })
+		} else finishTaskSession({ conversation: this, isError })
 	}
 }
 
 /** The thread; null until first needed or after a failure. */
 let foreground: Conversation | null = null
-/** Context for the thread (task results, mostly), sent along with its next request. */
-const notes: string[] = []
 
 /** A task Bol started: live while its session runs, kept (by name) so it can be messaged later. */
 type Task = {
 	id: string
 	name: string
 	/** The thread that started it. */
-	threadId: string | null
+	thread: Thread
 	sessionId: string | null
 	conversation: Conversation | null
 	status: TaskStatus
@@ -642,7 +661,7 @@ export async function loadTasks() {
 		tasks.set(record.taskId, {
 			id: record.taskId,
 			name: record.name,
-			threadId: record.threadId,
+			thread: threadFor({ id: record.threadId }),
 			sessionId: record.sessionId,
 			conversation: null,
 			status: 'done',
@@ -652,12 +671,11 @@ export async function loadTasks() {
 	}
 }
 
-/** The thread's task with this name (case and spacing aside); failing that, the latest anywhere. */
+/** Prefer this thread. An explicit earlier name is usable only when it identifies one task. */
 function findTask({ name }: { name: string }): Task | null {
 	const key = name.trim().toLowerCase()
 	const matching = [...tasks.values()].filter((task) => task.name.toLowerCase() === key)
-	const threadId = foreground?.sessionId ?? null
-	return matching.findLast((task) => task.threadId === threadId) ?? matching.at(-1) ?? null
+	return matching.findLast((task) => task.thread === activeThread) ?? (matching.length === 1 ? matching[0]! : null)
 }
 
 function taskEvent({ task }: { task: Task }) {
@@ -670,7 +688,34 @@ async function taskSessionStarted({ taskId, sessionId }: { taskId: string; sessi
 	if (task.sessionId === sessionId) return
 	task.sessionId = sessionId
 	taskEvent({ task })
-	await recordTask({ taskId, name: task.name, sessionId, threadId: task.threadId, at: new Date().toISOString() })
+	await saveTask({ task })
+}
+
+function saveTask({ task }: { task: Task }) {
+	if (task.sessionId == null) return
+	return recordTask({
+		taskId: task.id,
+		name: task.name,
+		sessionId: task.sessionId,
+		threadId: task.thread.id,
+		at: new Date().toISOString(),
+	})
+}
+
+/** A task can start before init, and a replacement query can be assigned a different id. */
+function bindThread({ id }: { id: string }) {
+	if (activeThread.id !== id) {
+		if (activeThread.id != null) threads.delete(activeThread.id)
+		const previous = activeThread
+		activeThread = threadFor({ id })
+		activeThread.notes.push(...previous.notes)
+		for (const task of tasks.values()) {
+			if (task.thread !== previous) continue
+			task.thread = activeThread
+			void saveTask({ task })
+		}
+	}
+	saveSession({ id })
 }
 
 function taskFinished({
@@ -682,7 +727,7 @@ function taskFinished({
 	conversation: Conversation
 	text: string
 	isError: boolean
-	request: string | null
+	request: string
 }) {
 	const task = conversation.job == null ? undefined : tasks.get(conversation.job)
 	if (task == null || task.conversation !== conversation) {
@@ -690,16 +735,18 @@ function taskFinished({
 		return
 	}
 	task.result = text
-	// A follow-up came in while it was answering: it carries on with that.
-	if (!conversation.hasQueued) {
-		conversation.close() // reopened if it's messaged again
-		task.conversation = null
-		task.status = isError ? 'failed' : 'done'
-		taskEvent({ task })
-	}
-	notes.push(
-		`[Task "${task.name}" ${isError ? 'failed' : 'finished'}; the user was already told, so don't repeat it unless asked. Last request: "${request ?? ''}". Result: ${text}]`,
+	task.thread.notes.push(
+		`[Task "${task.name}" ${isError ? 'failed' : 'finished'}; the user was already told, so don't repeat it unless asked. Last request: "${request}". Result: ${text}]`,
 	)
+}
+
+function finishTaskSession({ conversation, isError }: { conversation: Conversation; isError: boolean }) {
+	const task = conversation.job == null ? undefined : tasks.get(conversation.job)
+	if (task == null || task.conversation !== conversation) return
+	conversation.close()
+	task.conversation = null
+	task.status = isError ? 'failed' : 'done'
+	taskEvent({ task })
 }
 
 /** Sends `text` to a task: into its running session, or by reopening its finished one. */
@@ -720,13 +767,13 @@ function sendToTask({ task, text }: { task: Task; text: string }) {
 const threadHandlers: ThreadHandlers = {
 	async start({ name, brief }) {
 		const existing = findTask({ name })
-		if (existing != null && existing.threadId === (foreground?.sessionId ?? null)) {
+		if (existing != null && existing.thread === activeThread) {
 			return `There's already a task named "${existing.name}" (${existing.status}). Use message_task to change it, or pick another name.`
 		}
 		const task: Task = {
 			id: 't' + crypto.randomUUID().slice(0, 8),
 			name: name.trim(),
-			threadId: foreground?.sessionId ?? null,
+			thread: activeThread,
 			sessionId: null,
 			conversation: null,
 			status: 'running',
@@ -746,8 +793,7 @@ const threadHandlers: ThreadHandlers = {
 		return `Sent to "${task.name}"${task.sessionId == null ? '' : ', which is working on it again'}.`
 	},
 	async list() {
-		const threadId = foreground?.sessionId ?? null
-		const own = [...tasks.values()].filter((task) => task.threadId === threadId)
+		const own = [...tasks.values()].filter((task) => task.thread === activeThread)
 		if (own.length === 0) return 'No tasks in this conversation yet.'
 		return own
 			.map((task) => {
@@ -782,7 +828,7 @@ export function messageTask({ job, text }: { job: string; text: string }) {
 		return
 	}
 	sendToTask({ task, text })
-	notes.push(`[The user sent task "${task.name}" a message from the Threads window: "${text}"]`)
+	task.thread.notes.push(`[The user sent task "${task.name}" a message from the Threads window: "${text}"]`)
 	log({ msg: `task ${task.id} "${task.name}" messaged from Threads: ${text.slice(0, 160)}` })
 }
 
@@ -790,17 +836,24 @@ export function messageTask({ job, text }: { job: string; text: string }) {
  * The user deleted a thread in the Bol window (the app deletes the files): let go of it and of its
  * tasks, and start a new conversation if it was the current one.
  */
-export async function forgetThread({ sessionId }: { sessionId: string }) {
-	for (const task of [...tasks.values()]) {
-		if (task.threadId !== sessionId) continue
-		task.conversation?.close()
+export function forgetThread({ sessionId }: { sessionId: string }) {
+	threads.delete(sessionId)
+	for (const task of tasks.values()) {
+		if (task.thread.id !== sessionId) continue
+		stopTask({ job: task.id })
 		tasks.delete(task.id)
 	}
-	const saved = (await readFile(SESSION_FILE, 'utf8').catch(() => '')).trim()
-	if (foreground?.sessionId === sessionId || (foreground?.sessionId == null && saved === sessionId)) {
+	if (activeThread.id === sessionId) {
+		interruptSession()
 		resetSession()
 	}
 	log({ msg: `thread ${sessionId} deleted` })
+}
+
+/** Includes tasks whose "running" event was still in the pipe when the user stopped them. */
+export function stopTasks({ jobs }: { jobs?: string[] }) {
+	for (const job of jobs ?? tasks.keys()) stopTask({ job })
+	emit({ type: 'tasksStopped' })
 }
 
 export function stopTask({ job }: { job: string }) {
@@ -813,29 +866,27 @@ export function stopTask({ job }: { job: string }) {
 	log({ msg: `task ${job} "${task.name}" stopped` })
 }
 
-async function resumeId({ origin }: { origin: Origin }): Promise<string | undefined> {
-	switch (origin.kind) {
-		case 'fresh':
-			return undefined
-		case 'resume': {
-			const id = (await readFile(SESSION_FILE, 'utf8').catch(() => '')).trim()
-			if (id === '') return undefined
-			const last = await lastActivity({ sessionId: id })
-			if (last != null && Date.now() - last.getTime() > IDLE_CONVERSATION_MS) {
-				log({ msg: `session ${id} idle since ${last.toISOString()}, starting a new conversation` })
-				await writeFile(SESSION_FILE, '').catch(() => {})
-				return undefined
-			}
-			return id
+// Keep rapid reset, continue and init writes in command order.
+let saving = Promise.resolve()
+function saveSession({ id }: { id: string }) {
+	saving = saving.then(() => writeFile(SESSION_FILE, id)).catch(() => {})
+}
+
+/** Resolve the saved thread before accepting commands, even before Claude sends its first init. */
+export async function resumeSession() {
+	const id = (await readFile(SESSION_FILE, 'utf8').catch(() => '')).trim()
+	if (id !== '') {
+		const last = await lastActivity({ sessionId: id })
+		if (last != null && Date.now() - last.getTime() > IDLE_CONVERSATION_MS) {
+			log({ msg: `session ${id} idle since ${last.toISOString()}, starting a new conversation` })
+			saveSession({ id: '' })
+		} else {
+			activeThread = threadFor({ id })
+			startForeground().lastActivityAt = last?.getTime() ?? Date.now()
+			return
 		}
-		case 'continue':
-			await writeFile(SESSION_FILE, origin.sessionId).catch(() => {})
-			return origin.sessionId
-		case 'reopen':
-			return origin.sessionId
-		default:
-			return exhaustiveGuard(origin)
 	}
+	startForeground()
 }
 
 /** Appends to the threads index, which the app's Threads window lists. */
@@ -877,7 +928,9 @@ function summarizeTool({ name, input: inp }: { name: string; input: any }): stri
 	return ''
 }
 
-function startForeground({ origin }: { origin: Origin }): Conversation {
+function startForeground(): Conversation {
+	const origin: Origin =
+		activeThread.id == null ? { kind: 'fresh' } : { kind: 'continue', sessionId: activeThread.id }
 	const conversation = new Conversation({ job: null, taskName: null })
 	foreground = conversation
 	void conversation.run({ origin })
@@ -908,16 +961,16 @@ export async function requestMcpStatus() {
 }
 
 export function ensureSession() {
-	if (foreground == null) startForeground({ origin: { kind: 'resume' } })
+	if (foreground == null) startForeground()
 }
 
 /** The one-day rule: a thread idle that long is left behind, and the next request starts a new one. */
 function leaveIdleConversation() {
-	if (foreground == null || foreground.request != null) return
+	if (foreground == null || foreground.isBusy) return
 	const idleMs = Date.now() - foreground.lastActivityAt
-	if (foreground.sessionId == null || idleMs <= IDLE_CONVERSATION_MS) return
+	if (activeThread.id == null || idleMs <= IDLE_CONVERSATION_MS) return
 	log({
-		msg: `session ${foreground.sessionId} idle for ${Math.round(idleMs / 3_600_000)}h, starting a new conversation`,
+		msg: `session ${activeThread.id} idle for ${Math.round(idleMs / 3_600_000)}h, starting a new conversation`,
 	})
 	resetSession()
 }
@@ -925,22 +978,23 @@ function leaveIdleConversation() {
 export function say({ text, seq }: { text: string; seq: number }) {
 	leaveIdleConversation()
 	ensureSession()
-	foreground!.say({ text, context: notes.splice(0), seq })
+	foreground!.say({ text, context: activeThread.notes.splice(0), seq })
 }
 
 /** Makes a thread picked in the Threads window the conversation again, however old it is. */
 export function continueSession({ sessionId }: { sessionId: string }) {
-	if (foreground?.sessionId === sessionId) return
+	if (activeThread.id === sessionId) return
 	foreground?.close()
-	notes.splice(0)
-	startForeground({ origin: { kind: 'continue', sessionId } })
+	activeThread = threadFor({ id: sessionId })
+	saveSession({ id: sessionId })
+	startForeground()
 	log({ msg: `continuing session ${sessionId}` })
 }
 
-export async function interruptSession() {
-	if (foreground == null) return
-	await foreground.interrupt()
-	if (foreground != null) foreground.request = null
+export function interruptSession() {
+	const stopped = foreground
+	foreground = null
+	stopped?.interrupt()
 }
 
 export function closeSession() {
@@ -951,7 +1005,7 @@ export function closeSession() {
 /** A new thread. Running tasks carry on; they belong to the thread that started them. */
 export function resetSession() {
 	foreground?.close()
-	notes.splice(0)
-	void writeFile(SESSION_FILE, '').catch(() => {})
-	startForeground({ origin: { kind: 'fresh' } })
+	activeThread = threadFor({ id: null })
+	saveSession({ id: '' })
+	startForeground()
 }

@@ -35,8 +35,6 @@ final class Controller {
 	private enum BrainTask {
 		case idle
 		case working
-		/// Interrupted by the user: the result still on its way is dropped.
-		case cancelled
 	}
 
 	/// One utterance being captured. Callbacks from an older one are ignored by identity.
@@ -135,6 +133,8 @@ final class Controller {
 	private var isThreadShown = false
 	/// Numbers each request sent to the brain; an `idle` for an older one is stale.
 	private var requestSeq = 0
+	/// Reject controls and replies already in the pipe when Stop was pressed.
+	private var stops = ControlStops()
 	/// The latest request when a reply last arrived.
 	private var answeredSeq = 0
 	/// Background results and questions that arrived mid-conversation, shown once Bol is free.
@@ -232,11 +232,13 @@ final class Controller {
 	func stopEverything() {
 		pendingFiles = []
 		hud.model.attachments = []
-		computer.cancel()
+		// Stop the foreground. Voice Stop also calls stopTasks. Switching threads leaves jobs alone.
+		stops.throughSeq = requestSeq
+		computer.cancel(job: nil)
 		stopSpeaking()
 		if case .listening = state { abortListening() }
 		if brainTask == .working {
-			brainTask = .cancelled
+			brainTask = .idle
 			brain.interrupt()
 		}
 		pendingAnnouncement = nil
@@ -270,14 +272,25 @@ final class Controller {
 		onStateChange?()
 	}
 
-	func stopTasks() {
-		guard !tasks.isEmpty else { return }
-		for (job, _) in tasks { brain.stop(task: job) }
-		let count = tasks.count
-		tasks.removeAll()
-		deferredBackground.removeAll()
-		pendingAnnouncement = nil
-		progress.removeAll()
+	func forgetThread(sessionId: String) {
+		stops.forgottenThreads.insert(sessionId)
+		computer.cancel(threadId: sessionId)
+		brain.forget(thread: sessionId)
+	}
+
+	func stopTasks(jobs: [String]? = nil) {
+		stops.stop(jobs: jobs)
+		if let jobs {
+			for job in jobs { computer.cancel(job: job) }
+		} else {
+			computer.cancelTasks()
+		}
+		brain.stopTasks(jobs: jobs)
+		let stopped = tasks.filter { stops.contains(job: $0.job) }
+		guard !stopped.isEmpty else { return }
+		for (job, _) in stopped { progress.end(id: job) }
+		let count = stopped.count
+		tasks.removeAll { stops.contains(job: $0.job) }
 		onStateChange?()
 		hud.notice(title: count == 1 ? "Task stopped" : "\(count) tasks stopped", icon: "stop.fill", hideAfter: 1.6)
 	}
@@ -349,7 +362,7 @@ final class Controller {
 		stopEverything()
 		brain.continueConversation(sessionId: sessionId)
 		brainTask = .idle
-		isThreadShown = false  // the closed conversation sends no result to clear a cancelled task
+		isThreadShown = false
 		beginListening(mode: .manual)
 		hud.listening(status: "Listening · continuing this thread")
 	}
@@ -358,7 +371,7 @@ final class Controller {
 		stopEverything()
 		brain.reset()
 		brainTask = .idle
-		isThreadShown = false  // the closed conversation sends no result to clear a cancelled task
+		isThreadShown = false
 		hud.notice(
 			title: "New conversation", detail: "Bol starts fresh from here", icon: "square.and.pencil", hideAfter: 1.6)
 	}
@@ -782,7 +795,7 @@ final class Controller {
 			sayProgress()
 		case .screen(_, _?):
 			showUsingComputer()
-		case .result(let text, let isError, let job?, _):
+		case .result(let text, let isError, let job?, _, _):
 			// It stays listed until the brain says it's done (a follow-up may be queued).
 			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
 			Log.info(message: "task reply\(isError ? " (error)" : "") [\(name)]: \(text)")
@@ -810,6 +823,7 @@ final class Controller {
 		case .task(let job, let name, let status):
 			switch status {
 			case .running:
+				guard !stops.contains(job: job) else { return }
 				if !tasks.contains(where: { $0.job == job }) { tasks.append((job, name)) }
 				follow(id: job, name: name)
 			case .done, .failed, .stopped:
@@ -826,24 +840,31 @@ final class Controller {
 					"mcp: \(servers.joined(separator: ", "))\(problems.isEmpty ? "" : " | problems: \(problems.joined(separator: "; "))")"
 			)
 			onMCPStatus?(report)
-		case .control(let id, let action):
-			showUsingComputer()
-			computer.perform(action: action) { [weak self] result in
-				if result.isError { Log.info(message: "control \(action.name.rawValue) failed: \(result.text)") }
-				self?.brain.controlResult(id: id, result: result)
+		case .tasksStopped:
+			stops.acknowledge()
+		case .cancelControl(let job):
+			computer.cancel(job: job)
+		case .control(let id, let action, let owner):
+			let reply = brain.controlReply(id: id)
+			guard !stops.contains(owner: owner) else {
+				reply(ControlResult(text: "Stopped by the user.", isError: true))
+				return
 			}
-		case .idle(let seq):
-			guard seq >= requestSeq, brainTask != .idle else { return }  // a newer request is still running
+			showUsingComputer()
+			computer.perform(action: action, owner: owner) { result in
+				if result.isError { Log.info(message: "control \(action.name.rawValue) failed: \(result.text)") }
+				reply(result)
+			}
+		case .idle(let seq), .interrupted(let seq):
+			guard seq >= requestSeq, brainTask != .idle else { return }
+			answeredSeq = seq
 			brainTask = .idle
 			progress.end(id: ProgressTracker.conversationId)
 			if state == .thinking { goIdle() }
 			onStateChange?()
-		case .interrupted:
-			// Only clears a stop still waiting for it; a newer request keeps running untouched.
-			guard brainTask == .cancelled else { return }
-			brainTask = .idle
-			if state == .thinking { goIdle() }
 		case .restarted:
+			computer.cancel()
+			stops = ControlStops()
 			brainTask = .idle
 			pendingAnnouncement = nil
 			progress.removeAll()
@@ -862,16 +883,15 @@ final class Controller {
 			activity = "Looking at your screen"
 			onStateChange?()
 			if state == .thinking { hud.looking(reason: reason) } else { showUsingComputer() }
-		case .result(let text, let isError, nil, let isDelegated):
-			answeredSeq = requestSeq
-			pendingAnnouncement = nil  // the reply says more than "I'm on it"
-			// A reply doesn't end the work: queued requests may follow. The brain's `idle` does.
-			switch brainTask {
-			case .cancelled: return  // stopped by the user; drop what was already on its way
-			case .working, .idle: break
+		case .result(let text, let isError, nil, let isDelegated, let seq):
+			if let seq, seq <= stops.throughSeq { return }
+			answeredSeq = max(answeredSeq, seq ?? requestSeq)
+			if answeredSeq == requestSeq { pendingAnnouncement = nil }
+			// Even an error can have a queued turn behind it. Only local launch failures lack an idle.
+			if seq == nil {
+				brainTask = .idle
+				progress.end(id: ProgressTracker.conversationId)
 			}
-			if isError { brainTask = .idle }  // a failed session reports nothing further
-			progress.end(id: ProgressTracker.conversationId)
 			Log.info(message: "reply\(isError ? " (error)" : "")\(isDelegated ? " (handed to a task)" : ""): \(text)")
 			if !isThreadShown, isDelegated, !isError {
 				// What Bol started, in its own words; the task reports when it's done.

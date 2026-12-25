@@ -82,7 +82,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				},
 				continueThread: { [weak controller] id in controller?.continueConversation(sessionId: id) },
 				messageTask: { [weak controller] id, text in controller?.message(task: id, text: text) },
-				forgetThread: { [weak controller] id in controller?.brain.forget(thread: id) },
+				forgetThread: { [weak controller] id in controller?.forgetThread(sessionId: id) },
 				openSettings: { [weak settings] in settings?.show() }))
 		let session = Session(
 			statusItem: statusItem, controller: controller, settings: settings, threads: threads,
@@ -219,6 +219,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	}
 
 	func applicationWillTerminate(_ notification: Notification) {
+		session?.controller.computer.cancel()
 		session?.controller.brain.stop()
 	}
 
@@ -408,10 +409,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			}
 			if !controller.tasks.isEmpty {
 				let count = controller.tasks.count
-				menu.addItem(
-					item(
-						title: count == 1 ? "Stop Task" : "Stop \(count) Tasks", action: #selector(stopTasks),
-						symbol: "stop.circle"))
+				let stop = item(
+					title: count == 1 ? "Stop Task" : "Stop \(count) Tasks", action: #selector(stopTasks(_:)),
+					symbol: "stop.circle")
+				stop.representedObject = controller.tasks.map(\.job)
+				menu.addItem(stop)
 			}
 		}
 
@@ -509,7 +511,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	@objc private func stop() { session?.controller.stopEverything() }
 	@objc private func newConversation() { session?.controller.newConversation() }
 	@objc private func sendToBackground() { session?.controller.sendToBackground() }
-	@objc private func stopTasks() { session?.controller.stopTasks() }
+	@objc private func stopTasks(_ sender: NSMenuItem) {
+		guard let jobs = sender.representedObject as? [String] else { return }
+		session?.controller.stopTasks(jobs: jobs)
+	}
 	@objc private func pasteLastDictation() { session?.controller.pasteLastDictation() }
 
 	// Switches go through the settings model, so the window, config and controller stay in sync.
