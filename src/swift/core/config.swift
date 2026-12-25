@@ -19,12 +19,18 @@ struct Config: Codable, Equatable {
 	var endOfSpeechSeconds = 1.4
 	/// Show replies in the voice bar without speaking them.
 	var isSilentMode = false
+	/// Say how tasks are going while they run (that one started, and its result, are always said).
+	var isProgressSpoken = true
+	/// With nothing new to report, how often Bol says a task is still running.
+	var progressCheckInSeconds = 60.0
 	/// What other apps' sound does while Bol listens or speaks.
 	var otherAudio = OtherAudioBehavior.lower
 	/// What `lower` takes other apps down to: a share of their volume.
 	var otherAudioLevel = 0.2
 
 	var isChromeEnabled = true
+	/// Tasks may ask Codex, on your ChatGPT plan, when you ask for it.
+	var isCodexEnabled = true
 	var screenAccess = ScreenAccess.auto
 	var claudeModel = ClaudeModel.opus
 	var claudeEffort = ClaudeEffort.medium
@@ -54,7 +60,8 @@ struct AcceptedTerms: Codable, Equatable {
 /// The frontier models Bol offers. A stored choice that isn't one of them (older builds offered
 /// Sonnet, Haiku and "Claude Code's default") becomes Opus.
 enum ClaudeModel: String, Codable, CaseIterable {
-	case opus = "claude-opus-5-5"
+	case opus = "claude-opus-5-6"
+	case opus55 = "claude-opus-5-5"
 	case fable = "claude-fable-5-2"
 
 	init(from decoder: Decoder) throws {
@@ -63,7 +70,8 @@ enum ClaudeModel: String, Codable, CaseIterable {
 
 	var title: String {
 		switch self {
-		case .opus: return "Claude Opus 5.5"
+		case .opus: return "Claude Opus 5.6"
+		case .opus55: return "Claude Opus 5.5"
 		case .fable: return "Claude Fable 5.2"
 		}
 	}
@@ -71,6 +79,7 @@ enum ClaudeModel: String, Codable, CaseIterable {
 	var subtitle: String {
 		switch self {
 		case .opus: return "Recommended: frontier capability at voice speed"
+		case .opus55: return "The previous Opus"
 		case .fable: return "Most capable, slower replies"
 		}
 	}
@@ -153,6 +162,7 @@ extension Config {
 			Log.info(message: "config: none yet, using defaults")
 		} catch {
 			Log.info(message: "config: unreadable (\(error)), using defaults")
+			keepUnreadable(file: Constants.configFile)
 		}
 		// Keys found elsewhere are adopted into the config, which is the only place they're read from.
 		if config.apiKeys[.openai] == nil {
@@ -164,6 +174,22 @@ extension Config {
 		}
 		config.save()  // writes back new defaults and the current shape
 		return config
+	}
+
+	/// Copies a config this version can't read (one from a newer build, say) aside, since the defaults are about to
+	/// be saved over it. Returns the copy, which keeps the original's permissions: it can hold API keys.
+	@discardableResult
+	static func keepUnreadable(file: URL, now: Date = Date()) -> URL? {
+		let name = "config-unreadable-\(Int(now.timeIntervalSince1970)).json"
+		let copy = file.deletingLastPathComponent().appendingPathComponent(name)
+		do {
+			try FileManager.default.copyItem(at: file, to: copy)
+			Log.info(message: "config: kept the unreadable one as \(name)")
+			return copy
+		} catch {
+			Log.info(message: "config: couldn't keep the unreadable one: \(error)")
+			return nil
+		}
 	}
 
 	/// Saves in the background; saves run in order, so the last write wins.

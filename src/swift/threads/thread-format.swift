@@ -13,6 +13,7 @@ enum ToolStyle {
 		if name == "WebSearch" || name == "WebFetch" { return "globe" }
 		if name == "Agent" || name == "Task" { return "person.2" }
 		if name == "TodoWrite" { return "checklist" }
+		if lower.contains("ask_codex") { return "chevron.left.forwardslash.chevron.right" }
 		if lower.contains("chrome") { return "safari" }
 		if lower.contains("screenshot") || lower.contains("look_at_screen") || lower.contains("zoom") {
 			return "camera.viewfinder"

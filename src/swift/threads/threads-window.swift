@@ -9,6 +9,8 @@ import SwiftUI
 struct ThreadsActions {
 	/// Start talking to Bol in the current conversation (⌘J).
 	var talk: () -> Void = {}
+	/// Start fresh: the next thing you say begins a new conversation.
+	var newConversation: () -> Void = {}
 	/// Make this thread the conversation again, and listen.
 	var continueThread: (_ sessionId: String) -> Void = { _ in }
 	/// A follow-up typed into a task.
@@ -36,7 +38,7 @@ struct ThreadsView: View {
 		.background(keyboardShortcuts)
 	}
 
-	/// ⌘⇧[ / ⌘⇧] (as in t3code) and ⌘↑ / ⌘↓ move between threads; ⌘F searches.
+	/// ⌘N starts a new conversation (see its button); ⌘⇧[ / ⌘⇧] (as in t3code) and ⌘↑ / ⌘↓ move between threads; ⌘F searches.
 	private var keyboardShortcuts: some View {
 		ZStack {
 			Button("") { store.selectAdjacent(offset: -1) }.keyboardShortcut("[", modifiers: [.command, .shift])
@@ -78,6 +80,7 @@ struct ThreadsView: View {
 			.padding(.leading, 18)
 			.padding(.trailing, 12)
 			.padding(.bottom, 12)
+			NewThreadButton(action: actions.newConversation).padding(.horizontal, 12).padding(.bottom, 8)
 			SearchField(text: $store.query, isFocused: $isSearchFocused).padding(.horizontal, 12).padding(.bottom, 6)
 			ScrollView {
 				LazyVStack(alignment: .leading, spacing: 1, pinnedViews: []) {
@@ -283,6 +286,34 @@ struct ThreadsView: View {
 
 	private func centered<Content: View>(@ViewBuilder content: () -> Content) -> some View {
 		content().frame(maxWidth: .infinity, maxHeight: .infinity)
+	}
+}
+
+/// Spelled out, not one more icon: it was hard to find when only the menu bar and Settings had it.
+private struct NewThreadButton: View {
+	let action: () -> Void
+	@State private var isHovering = false
+
+	var body: some View {
+		Button(action: action) {
+			HStack(spacing: 6) {
+				Image(systemName: "square.and.pencil").font(.system(size: 11, weight: .medium))
+				Text("New Conversation").font(UI.bodyMedium)
+				Spacer(minLength: 0)
+				KeyCaps(glyphs: [.command, KeyGlyph(label: "N")], size: 9.5)
+			}
+			.padding(.horizontal, 8)
+			.frame(height: 30)
+			.background(
+				Color.primary.opacity(isHovering ? 0.14 : 0.08),
+				in: RoundedRectangle(cornerRadius: 7, style: .continuous)
+			)
+			.contentShape(Rectangle())
+		}
+		.buttonStyle(.plain)
+		.keyboardShortcut("n", modifiers: .command)
+		.onHover { isHovering = $0 }
+		.help("Bol starts fresh from here (⌘N)")
 	}
 }
 

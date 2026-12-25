@@ -89,6 +89,8 @@ struct AssistantPane: View {
 
 			MCPServersSection(model: model)
 
+			CodexSection(model: model)
+
 			SkillsSection(model: model)
 
 			SettingsGroup(title: "Access") {

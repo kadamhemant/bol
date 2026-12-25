@@ -22,10 +22,14 @@ export const PROMPT_FILE = join(BOL_DIR, 'system_prompt.md')
 export const DEFAULT_PROMPT_FILE = join(BOL_DIR, 'default_system_prompt.md')
 // The user's own MCP servers (see mcp-config.ts); edited in Settings → Assistant or by hand.
 export const MCP_FILE = join(BOL_DIR, 'mcp.json')
+/** Claude Code settings for Bol's sessions only (see claude-settings.ts); optional, edited by hand. */
+export const CLAUDE_SETTINGS_FILE = join(BOL_DIR, 'claude-settings.json')
 /** Server names Bol registers itself; a custom server can't take them. */
 export const RESERVED_MCP_NAMES = ['bol']
 
 export const IS_CHROME_ENABLED = process.env.BOL_CHROME !== '0'
+/** Tasks may ask Codex when the user wants ChatGPT (Settings → Assistant → Codex). */
+export const IS_CODEX_ENABLED = process.env.BOL_CODEX !== '0'
 // Screen access: "auto" (Claude looks when needed) or "off".
 /** Reasoning effort for every request and task (Settings → Assistant → Effort). Never below medium: anything else, `low` included, runs at medium. */
 export const EFFORT = z.enum(['medium', 'high', 'xhigh', 'max']).catch('medium').parse(process.env.BOL_EFFORT)

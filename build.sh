@@ -14,7 +14,11 @@ VERSION="${BOL_VERSION:-0.1.0}"
 BUILD="${BOL_BUILD:-1}"
 
 echo "→ Installing brain dependencies"
-bun install --frozen-lockfile --silent
+if ! BUN_LOG="$(bun install --frozen-lockfile 2>&1)"; then
+  print -r -- "$BUN_LOG"
+  echo "✘ Couldn't install dependencies with Bun $(bun --version 2>/dev/null || echo "(not found)"). If it's an old version, run: bun upgrade"
+  exit 1
+fi
 
 ARCHS=("$(uname -m)")
 [[ "${BOL_UNIVERSAL:-0}" == 1 ]] && ARCHS=(arm64 x86_64)
@@ -35,7 +39,7 @@ echo "→ Compiling Swift (${ARCHS[*]})"
 # errors rather than packaging a previous build's binary.
 SLICES=()
 for ARCH in "${ARCHS[@]}"; do
-  TRIPLE=(--triple "$ARCH-apple-macosx13.0")
+  TRIPLE=(--triple "$ARCH-apple-macosx14.0")
   if ! SWIFT_LOG="$(swift build -c release "${TRIPLE[@]}" 2>&1)"; then
     print -r -- "$SWIFT_LOG" | grep -E "error:" | sort -u
     echo "✘ Swift build failed ($ARCH)"
@@ -76,7 +80,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleShortVersionString</key><string>$VERSION</string>
   <key>CFBundleVersion</key><string>$BUILD</string>
-  <key>LSMinimumSystemVersion</key><string>13.0</string>
+  <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
   <key>NSMicrophoneUsageDescription</key><string>Bol listens to your voice when you press ⌘J.</string>
   <key>NSAudioCaptureUsageDescription</key><string>Bol turns other apps' sound down while you talk to it and while it speaks.</string>

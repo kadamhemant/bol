@@ -40,6 +40,15 @@ import Testing
 		#expect(config.speechToText.openai.language == nil)
 	}
 
+	@Test func offersOpus56AndKeepsASavedOpus55() throws {
+		#expect(Config().claudeModel.rawValue == "claude-opus-5-6")
+		let saved = try Config.decoded(data: Data(#"{"claudeModel": "claude-opus-5-5"}"#.utf8))
+		#expect(saved.claudeModel == .opus55)
+		let picked = try Config.decoded(data: Data(#"{"claudeModel": "claude-opus-5-6"}"#.utf8))
+		#expect(picked.claudeModel == .opus)
+		#expect(Format.model(id: "claude-opus-5-6") == "Opus 5.6")
+	}
+
 	@Test func fillsMissingKeysWithDefaults() throws {
 		let config = try Config.decoded(
 			data: Data(#"{"isSilentMode": true, "textToSpeech": {"provider": "system"}}"#.utf8))
@@ -56,6 +65,23 @@ import Testing
 		original.apiKeys[.openai] = "sk-test"
 		let data = try JSONEncoder().encode(original)
 		#expect(try Config.decoded(data: data) == original)
+	}
+
+	@Test func keepsACopyOfAConfigItCannotRead() throws {
+		let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+		try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+		defer { try? FileManager.default.removeItem(at: directory) }
+		let file = directory.appendingPathComponent("config.json")
+		let data = Data(#"{"textToSpeech": {"provider": "from-a-newer-build"}}"#.utf8)
+		try data.write(to: file)
+		try FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: file.path)
+		#expect(throws: DecodingError.self) { try Config.decoded(data: data) }
+
+		let copy = try #require(Config.keepUnreadable(file: file))
+		#expect(try Data(contentsOf: copy) == data)
+		#expect(try Data(contentsOf: file) == data)
+		let permissions = try FileManager.default.attributesOfItem(atPath: copy.path)[.posixPermissions] as? Int
+		#expect(permissions == 0o600)
 	}
 
 	@Test func storesOnlyNonEmptyTrimmedKeys() {

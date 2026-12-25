@@ -9,7 +9,7 @@ Mac, then tells you when it's done. Runs on your Claude subscription. [agentbol.
 2. [Download Bol](https://agentbol.com/download), drag it to Applications, open it. Setup takes two minutes.
 3. Press **⌘J** anywhere and talk.
 
-macOS 13+, Apple silicon or Intel. Signed, notarized, and it updates itself when it's idle.
+macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when it's idle.
 
 > [!WARNING]
 > Bol runs Claude Code with **permission checks off**: it acts on your Mac without asking first.
@@ -21,10 +21,13 @@ macOS 13+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 
 ## What it does
 
-- **Talk:** ⌘J, speak, Enter to send, Esc to stop. Replies are spoken (macOS, OpenAI or Noiz AI voices).
+- **Talk:** ⌘J, speak, Enter to send, Esc to stop. Replies are spoken (Kokoro on your Mac, macOS, OpenAI or Noiz AI voices).
 - **Work:** every Claude Code tool, MCP servers, Claude in Chrome, and its own computer use.
-- **Models:** Claude Opus 5.5 or Fable 5.2 only, never below medium effort.
-- **Tasks:** long jobs run in the background; Bol comes back when they're done.
+- **Models:** Claude Opus 5.6, Opus 5.5 or Fable 5.2 only, never below medium effort.
+- **Tasks:** long jobs run in the background; Bol says what it started, how it's going
+  (Settings → Voice → Task updates), and when they're done.
+- **Codex:** say "ask ChatGPT to review this project" and a task asks Codex, on your ChatGPT plan. Needs the Codex
+  CLI, signed in with ChatGPT (Settings → Assistant → Codex). Read-only unless you ask for changes.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
 

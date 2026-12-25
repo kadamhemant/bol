@@ -15,21 +15,64 @@ final class ComputerControl {
 	var onSendingKeys: ((Bool) -> Void)?
 
 	private let queue = DispatchQueue(label: "bol.control", qos: .userInitiated)
-	/// What the latest screenshot showed; click coordinates are relative to it.
-	private var mapping: ScreenMapping?
-	/// The display chosen with `switch_display`, or nil to follow the frontmost window.
-	private var pinnedDisplayName: String?
-	private var isLeftButtonDown = false
-	/// Bumped by `cancel()`: a running batch stops before its next action.
-	private var epoch = 0
-	private let epochLock = NSLock()
+	/// Main owns the live tokens. The serial worker keeps its original token even if a job reopens.
+	private var sessions: [String?: Session] = [:]
+	private var heldButton: Session?
+	private var current = Session()
+	private let sendEvent: (CGEvent) -> Void
+	private let isTrusted: () -> Bool
 
-	func perform(action: ControlAction, completion: @escaping (ControlResult) -> Void) {
-		let startEpoch = currentEpoch
+	init(
+		sendEvent: @escaping (CGEvent) -> Void = { $0.post(tap: .cghidEventTap) },
+		isTrusted: @escaping () -> Bool = { AXIsProcessTrusted() }
+	) {
+		self.sendEvent = sendEvent
+		self.isTrusted = isTrusted
+	}
+
+	private final class Session {
+		var threadId: String?
+		/// What the latest screenshot showed; click coordinates are relative to it.
+		var mapping: ScreenMapping?
+		/// The display chosen with `switch_display`, or nil to follow the frontmost window.
+		var pinnedDisplayName: String?
+
+		private let condition = NSCondition()
+		private var isCancelled = false
+
+		func cancel() {
+			condition.lock()
+			isCancelled = true
+			condition.broadcast()
+			condition.unlock()
+		}
+
+		/// Check and post under the same lock. Releases always run, even after cancellation.
+		func check(_ work: () -> Void = {}) throws {
+			condition.lock()
+			defer { condition.unlock() }
+			guard !isCancelled else { throw ControlError(message: "Stopped by the user.") }
+			work()
+		}
+
+		func pause(seconds: TimeInterval) throws {
+			let end = Date().addingTimeInterval(seconds)
+			condition.lock()
+			while !isCancelled, condition.wait(until: end) {}
+			condition.unlock()
+			try check()
+		}
+	}
+
+	func perform(action: ControlAction, owner: ControlOwner, completion: @escaping (ControlResult) -> Void) {
+		let session = sessions[owner.job] ?? Session()
+		session.threadId = owner.threadId
+		sessions[owner.job] = session
 		queue.async {
+			self.current = session
 			var result: ControlResult
 			do {
-				result = try self.run(action: action, epoch: startEpoch)
+				result = try self.run(action: action)
 			} catch let error as ControlError {
 				result = ControlResult(text: error.message, isError: true)
 			} catch {
@@ -39,28 +82,46 @@ final class ComputerControl {
 		}
 	}
 
-	/// The user pressed stop: nothing further is clicked or typed, and a held button is released.
-	func cancel() {
-		epochLock.lock()
-		epoch += 1
-		epochLock.unlock()
-		queue.async {
-			guard self.isLeftButtonDown else { return }
-			self.isLeftButtonDown = false
-			self.postMouse(type: .leftMouseUp, at: self.cursorLocation)
+	func cancel(job: String?) {
+		guard let session = sessions.removeValue(forKey: job) else { return }
+		session.cancel()
+		if heldButton === session {
+			heldButton = nil
+			postMouse(type: .leftMouseUp, at: cursorLocation)
 		}
 	}
 
-	private var currentEpoch: Int {
-		epochLock.lock()
-		defer { epochLock.unlock() }
-		return epoch
+	func cancel(threadId: String) {
+		for (job, session) in sessions where session.threadId == threadId { cancel(job: job) }
+	}
+
+	func cancelTasks() {
+		for job in sessions.keys where job != nil { cancel(job: job) }
+	}
+
+	func cancel() {
+		for job in sessions.keys { cancel(job: job) }
+	}
+
+	/// Give the worker time to release keys and modifiers on quit. Main must stay free for onMain.
+	func cancelAndDrain(completion: @escaping () -> Void) {
+		cancel()
+		// AppKit enters a modal run loop for terminateLater. The deadline must also run in that mode.
+		let timeout = Timer(timeInterval: 0.5, repeats: false) { _ in completion() }
+		RunLoop.main.add(timeout, forMode: .common)
+		queue.async {
+			DispatchQueue.main.async {
+				guard timeout.isValid else { return }
+				timeout.invalidate()
+				completion()
+			}
+		}
 	}
 
 	// MARK: Actions
 
-	private func run(action: ControlAction, epoch startEpoch: Int) throws -> ControlResult {
-		guard currentEpoch == startEpoch else { throw ControlError(message: "Stopped by the user.") }
+	private func run(action: ControlAction) throws -> ControlResult {
+		try current.check()
 		switch action.name {
 		case .screenshot:
 			return try screenshot()
@@ -80,20 +141,30 @@ final class ComputerControl {
 			return try drag(action: action)
 		case .leftMouseDown:
 			try requireAccessibility()
-			guard !isLeftButtonDown else { throw ControlError(message: "The left button is already held.") }
-			postMouse(type: .leftMouseDown, at: cursorLocation)
-			isLeftButtonDown = true
+			try onMain {
+				guard self.heldButton == nil else { throw ControlError(message: "The left button is already held.") }
+				try self.current.check {
+					self.postMouse(type: .leftMouseDown, at: self.cursorLocation)
+					self.heldButton = self.current
+				}
+			}
 			return ControlResult(text: "Left button pressed and held.")
 		case .leftMouseUp:
 			try requireAccessibility()
-			postMouse(type: .leftMouseUp, at: cursorLocation)
-			isLeftButtonDown = false
+			try onMain {
+				try self.current.check {
+					guard self.heldButton === self.current else { return }
+					self.postMouse(type: .leftMouseUp, at: self.cursorLocation)
+					self.heldButton = nil
+				}
+			}
 			return ControlResult(text: "Left button released.")
 		case .mouseMove:
 			try requireAccessibility()
 			let point = try screenPoint(coordinate: action.coordinate)
-			postMouse(type: isLeftButtonDown ? .leftMouseDragged : .mouseMoved, at: point)
-			pause(seconds: 0.08)
+			let isDragging = try canMovePointer()
+			try current.check { postMouse(type: isDragging ? .leftMouseDragged : .mouseMoved, at: point) }
+			try current.pause(seconds: 0.08)
 			return ControlResult(text: "Moved the pointer to \(describe(coordinate: action.coordinate)).")
 		case .scroll:
 			return try scroll(action: action)
@@ -104,39 +175,42 @@ final class ComputerControl {
 		case .holdKey:
 			return try holdKey(action: action)
 		case .cursorPosition:
-			let point = currentMapping().imagePoint(screen: cursorLocation)
+			let point = try currentMapping().imagePoint(screen: cursorLocation)
 			return ControlResult(text: "The pointer is at (\(Int(point.x)), \(Int(point.y))).")
 		case .openApplication:
 			return try openApplication(name: action.app)
 		case .readClipboard:
-			let text = onMain { NSPasteboard.general.string(forType: .string) }
+			let text = try onMain {
+				try self.current.check()
+				return NSPasteboard.general.string(forType: .string)
+			}
 			return ControlResult(text: text ?? "The clipboard has no text.")
 		case .writeClipboard:
 			guard let text = action.text else { throw ControlError(message: "write_clipboard needs text.") }
-			onMain {
+			try onMain {
+				try self.current.check()
 				NSPasteboard.general.clearContents()
 				NSPasteboard.general.setString(text, forType: .string)
 			}
 			return ControlResult(text: "Copied \(text.count) characters to the clipboard.")
 		case .wait:
 			let seconds = min(max(action.duration ?? 1, 0), 30)
-			let end = Date().addingTimeInterval(seconds)
-			while Date() < end, currentEpoch == startEpoch { pause(seconds: 0.1) }
+			try current.pause(seconds: seconds)
 			return ControlResult(text: "Waited \(String(format: "%.1f", seconds)) seconds.")
 		case .switchDisplay:
 			return try switchDisplay(name: action.display)
 		case .batch:
-			return try batch(actions: action.actions, epoch: startEpoch)
+			return try batch(actions: action.actions)
 		}
 	}
 
-	private func batch(actions: [ControlAction]?, epoch startEpoch: Int) throws -> ControlResult {
+	private func batch(actions: [ControlAction]?) throws -> ControlResult {
 		guard let actions, !actions.isEmpty else { throw ControlError(message: "computer_batch needs actions.") }
 		var combined = ControlResult(text: "")
 		var lines: [String] = []
 		for (index, action) in actions.enumerated() {
 			do {
-				let result = try run(action: action, epoch: startEpoch)
+				let result = try run(action: action)
 				lines.append("\(index + 1). \(result.text)")
 				combined.imagePaths += result.imagePaths
 			} catch let error as ControlError {
@@ -161,7 +235,7 @@ final class ComputerControl {
 		// The scale that was actually produced, so clicks land exactly where the picture shows.
 		let actual = ScreenMapping(
 			frame: display.frame, scale: image.size.width / display.frame.width, displayName: display.name)
-		mapping = actual
+		current.mapping = actual
 		var text = "Screenshot of \(display.name), \(Int(image.size.width))x\(Int(image.size.height)) pixels. "
 		text += "Coordinates for clicks are pixels in this image."
 		if let app = onMain({ NSWorkspace.shared.frontmostApplication?.localizedName }) {
@@ -177,7 +251,7 @@ final class ComputerControl {
 		guard let region, region.count == 4 else {
 			throw ControlError(message: "zoom needs region [x0, y0, x1, y1] in screenshot pixels.")
 		}
-		let mapping = currentMapping()
+		let mapping = try currentMapping()
 		let a = mapping.screenPoint(imageX: min(region[0], region[2]), imageY: min(region[1], region[3]))
 		let b = mapping.screenPoint(imageX: max(region[0], region[2]), imageY: max(region[1], region[3]))
 		let rect = CGRect(x: a.x, y: a.y, width: max(b.x - a.x, 8), height: max(b.y - a.y, 8))
@@ -194,22 +268,26 @@ final class ComputerControl {
 		let output = directory.appendingPathComponent("bol-screen-\(UUID().uuidString).jpg")
 		defer { try? FileManager.default.removeItem(at: raw) }
 
-		onMain { self.onCapturing?(true) }
-		pause(seconds: 0.06)  // one frame, so the voice bar is gone from the next composite
+		try onMain {
+			try self.current.check()
+			self.onCapturing?(true)
+		}
+		defer { onMain { self.onCapturing?(false) } }
+		try current.pause(seconds: 0.06)  // one frame, so the voice bar is gone from the next composite
 		let process = Process()
 		process.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
 		let area = [rect.minX, rect.minY, rect.width, rect.height].map { String(Int($0.rounded())) }.joined(
 			separator: ",")
 		process.arguments = ["-x", "-t", "png", "-R", area, raw.path]
+		try current.check()
 		do {
 			try process.run()
 			process.waitUntilExit()
 		} catch {
-			onMain { self.onCapturing?(false) }
 			throw ControlError(message: "Couldn't run screencapture: \(error.localizedDescription)")
 		}
-		onMain { self.onCapturing?(false) }
 
+		try current.check()
 		let options: [CFString: Any] = [
 			kCGImageSourceCreateThumbnailFromImageAlways: true, kCGImageSourceThumbnailMaxPixelSize: Int(maxEdge),
 			kCGImageSourceCreateThumbnailWithTransform: true,
@@ -232,6 +310,15 @@ final class ComputerControl {
 
 	// MARK: Pointer
 
+	/// A button held across tool calls belongs exclusively to the session that pressed it.
+	private func canMovePointer() throws -> Bool {
+		try onMain {
+			guard let heldButton = self.heldButton else { return false }
+			guard heldButton === self.current else { throw ControlError(message: "Another task holds the mouse.") }
+			return true
+		}
+	}
+
 	private func click(action: ControlAction, button: CGMouseButton, count: Int, label: String) throws -> ControlResult
 	{
 		try requireAccessibility()
@@ -251,17 +338,22 @@ final class ComputerControl {
 		case .center: (down, up) = (.otherMouseDown, .otherMouseUp)
 		@unknown default: (down, up) = (.leftMouseDown, .leftMouseUp)
 		}
-		postMouse(type: .mouseMoved, at: point)
-		pause(seconds: 0.04)
-		press(modifiers: held.modifiers, isDown: true)
-		for state in 1...count {
-			postMouse(type: down, at: point, button: button, clickState: state, flags: held.flags)
-			pause(seconds: 0.02)
-			postMouse(type: up, at: point, button: button, clickState: state, flags: held.flags)
-			pause(seconds: 0.05)
+		guard try !canMovePointer() else { throw ControlError(message: "Release the left button first.") }
+		try current.check { postMouse(type: .mouseMoved, at: point) }
+		try current.pause(seconds: 0.04)
+		try withModifiers(held.modifiers) {
+			for state in 1...count {
+				try current.check {
+					postMouse(type: down, at: point, button: button, clickState: state, flags: held.flags)
+				}
+				do {
+					defer { postMouse(type: up, at: point, button: button, clickState: state, flags: held.flags) }
+					try current.pause(seconds: 0.02)
+				}
+				try current.pause(seconds: 0.05)
+			}
 		}
-		press(modifiers: held.modifiers, isDown: false)
-		pause(seconds: 0.12)  // let the app react before the next action or screenshot
+		try current.pause(seconds: 0.12)
 		return ControlResult(text: "\(label) at \(describe(coordinate: action.coordinate)).")
 	}
 
@@ -269,20 +361,26 @@ final class ComputerControl {
 		try requireAccessibility()
 		let end = try screenPoint(coordinate: action.coordinate)
 		let start = try action.startCoordinate.map { try screenPoint(coordinate: $0) } ?? cursorLocation
-		postMouse(type: .mouseMoved, at: start)
-		pause(seconds: 0.05)
-		postMouse(type: .leftMouseDown, at: start)
-		pause(seconds: 0.08)
-		let steps = 12
-		for step in 1...steps {
-			let t = CGFloat(step) / CGFloat(steps)
-			let point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
-			postMouse(type: .leftMouseDragged, at: point)
-			pause(seconds: 0.015)
+		guard try !canMovePointer() else { throw ControlError(message: "Release the left button first.") }
+		try current.check { postMouse(type: .mouseMoved, at: start) }
+		try current.pause(seconds: 0.05)
+		try current.check { postMouse(type: .leftMouseDown, at: start) }
+		do {
+			var point = start
+			defer { postMouse(type: .leftMouseUp, at: point) }
+			try current.pause(seconds: 0.08)
+			let steps = 12
+			for step in 1...steps {
+				let t = CGFloat(step) / CGFloat(steps)
+				try current.check {
+					point = CGPoint(x: start.x + (end.x - start.x) * t, y: start.y + (end.y - start.y) * t)
+					postMouse(type: .leftMouseDragged, at: point)
+				}
+				try current.pause(seconds: 0.015)
+			}
+			try current.pause(seconds: 0.08)
 		}
-		pause(seconds: 0.08)
-		postMouse(type: .leftMouseUp, at: end)
-		pause(seconds: 0.12)
+		try current.pause(seconds: 0.12)
 		return ControlResult(text: "Dragged to \(describe(coordinate: action.coordinate)).")
 	}
 
@@ -299,17 +397,18 @@ final class ComputerControl {
 		case "right": horizontal = -amount
 		default: throw ControlError(message: "scroll_direction must be up, down, left or right.")
 		}
-		postMouse(type: .mouseMoved, at: point)
-		pause(seconds: 0.04)
+		_ = try canMovePointer()
+		try current.check { postMouse(type: .mouseMoved, at: point) }
+		try current.pause(seconds: 0.04)
 		// One wheel notch at a time, as a mouse would send them.
 		for _ in 0..<Int(amount) {
 			let event = CGEvent(
 				scrollWheelEvent2Source: nil, units: .line, wheelCount: 2, wheel1: vertical.signum() * 3,
 				wheel2: horizontal.signum() * 3, wheel3: 0)
-			event?.post(tap: .cghidEventTap)
-			pause(seconds: 0.012)
+			try current.check { if let event { sendEvent(event) } }
+			try current.pause(seconds: 0.012)
 		}
-		pause(seconds: 0.15)
+		try current.pause(seconds: 0.15)
 		return ControlResult(
 			text: "Scrolled \(action.scrollDirection ?? "") by \(amount) at \(describe(coordinate: action.coordinate))."
 		)
@@ -324,7 +423,7 @@ final class ComputerControl {
 		else { return }
 		event.setIntegerValueField(.mouseEventClickState, value: Int64(clickState))
 		event.flags = flags
-		event.post(tap: .cghidEventTap)
+		sendEvent(event)
 	}
 
 	/// The pointer's position in global screen points (origin top left).
@@ -336,35 +435,37 @@ final class ComputerControl {
 		try requireAccessibility()
 		guard let text, !text.isEmpty else { throw ControlError(message: "type needs text.") }
 		var pending = ""
-		func flush() {
+		func flush() throws {
 			guard !pending.isEmpty else { return }
 			let units = Array(pending.utf16)
 			// An event carries a short string; longer text goes out in pieces.
 			for start in stride(from: 0, to: units.count, by: 16) {
 				let chunk = Array(units[start..<min(start + 16, units.count)])
-				for isDown in [true, false] {
-					let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: isDown)
-					event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
-					event?.post(tap: .cghidEventTap)
+				try current.check {
+					for isDown in [true, false] {
+						let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: isDown)
+						event?.keyboardSetUnicodeString(stringLength: chunk.count, unicodeString: chunk)
+						if let event { sendEvent(event) }
+					}
 				}
-				pause(seconds: 0.008)
+				try current.pause(seconds: 0.008)
 			}
 			pending = ""
 		}
 		for character in text {
 			switch character {
 			case "\n", "\r\n":
-				flush()
-				tap(keyCode: CGKeyCode(kVK_Return), flags: [])
+				try flush()
+				try tap(keyCode: CGKeyCode(kVK_Return), flags: [])
 			case "\t":
-				flush()
-				tap(keyCode: CGKeyCode(kVK_Tab), flags: [])
+				try flush()
+				try tap(keyCode: CGKeyCode(kVK_Tab), flags: [])
 			default:
 				pending.append(character)
 			}
 		}
-		flush()
-		pause(seconds: 0.08)
+		try flush()
+		try current.pause(seconds: 0.08)
 		return ControlResult(text: "Typed \(text.count) characters.")
 	}
 
@@ -372,15 +473,18 @@ final class ComputerControl {
 		try requireAccessibility()
 		let combo = try keyCombo(text: action.text)
 		let times = min(max(action.repeat ?? 1, 1), 100)
-		onMain { self.onSendingKeys?(true) }
-		defer { onMain { self.onSendingKeys?(false) } }
-		press(modifiers: combo.modifiers, isDown: true)
-		for _ in 0..<times {
-			if let keyCode = combo.keyCode { tap(keyCode: keyCode, flags: combo.flags) }
-			pause(seconds: 0.03)
+		try onMain {
+			try self.current.check()
+			self.onSendingKeys?(true)
 		}
-		press(modifiers: combo.modifiers, isDown: false)
-		pause(seconds: 0.1)
+		defer { onMain { self.onSendingKeys?(false) } }
+		try withModifiers(combo.modifiers) {
+			for _ in 0..<times {
+				if let keyCode = combo.keyCode { try tap(keyCode: keyCode, flags: combo.flags) }
+				try current.pause(seconds: 0.03)
+			}
+		}
+		try current.pause(seconds: 0.1)
 		return ControlResult(text: "Pressed \(action.text ?? "")\(times > 1 ? " \(times) times" : "").")
 	}
 
@@ -388,13 +492,20 @@ final class ComputerControl {
 		try requireAccessibility()
 		let combo = try keyCombo(text: action.text)
 		let seconds = min(max(action.duration ?? 1, 0), 30)
-		onMain { self.onSendingKeys?(true) }
+		try onMain {
+			try self.current.check()
+			self.onSendingKeys?(true)
+		}
 		defer { onMain { self.onSendingKeys?(false) } }
-		press(modifiers: combo.modifiers, isDown: true)
-		if let keyCode = combo.keyCode { postKey(keyCode: keyCode, isDown: true, flags: combo.flags) }
-		pause(seconds: seconds)
-		if let keyCode = combo.keyCode { postKey(keyCode: keyCode, isDown: false, flags: combo.flags) }
-		press(modifiers: combo.modifiers, isDown: false)
+		try withModifiers(combo.modifiers) {
+			if let keyCode = combo.keyCode {
+				try current.check { postKey(keyCode: keyCode, isDown: true, flags: combo.flags) }
+				defer { postKey(keyCode: keyCode, isDown: false, flags: combo.flags) }
+				try current.pause(seconds: seconds)
+			} else {
+				try current.pause(seconds: seconds)
+			}
+		}
 		return ControlResult(text: "Held \(action.text ?? "") for \(String(format: "%.1f", seconds)) seconds.")
 	}
 
@@ -409,24 +520,30 @@ final class ComputerControl {
 	}
 
 	/// Modifier keys go down and up as real key events, so system shortcuts see them too.
-	private func press(modifiers: [KeyCombo.Modifier], isDown: Bool) {
+	private func withModifiers(_ modifiers: [KeyCombo.Modifier], work: () throws -> Void) throws {
 		var flags = CGEventFlags()
-		for modifier in isDown ? modifiers : modifiers.reversed() {
-			if isDown { flags.insert(modifier.flag) }
-			postKey(keyCode: modifier.keyCode, isDown: isDown, flags: isDown ? flags : [])
-			pause(seconds: 0.01)
+		var held: [KeyCombo.Modifier] = []
+		defer {
+			for modifier in held.reversed() { postKey(keyCode: modifier.keyCode, isDown: false, flags: []) }
 		}
+		for modifier in modifiers {
+			flags.insert(modifier.flag)
+			try current.check { postKey(keyCode: modifier.keyCode, isDown: true, flags: flags) }
+			held.append(modifier)
+			try current.pause(seconds: 0.01)
+		}
+		try work()
 	}
 
-	private func tap(keyCode: CGKeyCode, flags: CGEventFlags) {
-		postKey(keyCode: keyCode, isDown: true, flags: flags)
+	private func tap(keyCode: CGKeyCode, flags: CGEventFlags) throws {
+		try current.check { postKey(keyCode: keyCode, isDown: true, flags: flags) }
 		postKey(keyCode: keyCode, isDown: false, flags: flags)
 	}
 
 	private func postKey(keyCode: CGKeyCode, isDown: Bool, flags: CGEventFlags) {
 		let event = CGEvent(keyboardEventSource: nil, virtualKey: keyCode, keyDown: isDown)
 		event?.flags = flags
-		event?.post(tap: .cghidEventTap)
+		if let event { sendEvent(event) }
 	}
 
 	// MARK: Apps and displays
@@ -438,10 +555,11 @@ final class ComputerControl {
 			process.executableURL = URL(fileURLWithPath: "/usr/bin/open")
 			process.arguments = [flag, name]
 			process.standardError = FileHandle.nullDevice
+			try current.check()
 			guard (try? process.run()) != nil else { continue }
 			process.waitUntilExit()
 			if process.terminationStatus == 0 {
-				pause(seconds: 0.6)  // time to come to the front
+				try current.pause(seconds: 0.6)  // time to come to the front
 				return ControlResult(text: "Opened \(name).")
 			}
 		}
@@ -453,7 +571,8 @@ final class ComputerControl {
 			throw ControlError(message: "switch_display needs a display name or \"auto\".")
 		}
 		if name.lowercased() == "auto" {
-			pinnedDisplayName = nil
+			current.pinnedDisplayName = nil
+			current.mapping = nil
 			return ControlResult(text: "Following the frontmost window's display again. Take a screenshot to see it.")
 		}
 		let all = displays()
@@ -461,7 +580,9 @@ final class ComputerControl {
 			throw ControlError(
 				message: "No display called \"\(name)\". Attached: \(all.map(\.name).joined(separator: ", ")).")
 		}
-		pinnedDisplayName = match.name
+		try current.check()
+		current.pinnedDisplayName = match.name
+		current.mapping = nil
 		return ControlResult(text: "Switched to \(match.name). Take a screenshot to see it.")
 	}
 
@@ -482,7 +603,11 @@ final class ComputerControl {
 	/// The pinned display, else the one showing the frontmost app's window, else the primary one.
 	private func targetDisplay() -> (name: String, frame: CGRect) {
 		let all = displays()
-		if let pinnedDisplayName, let pinned = all.first(where: { $0.name == pinnedDisplayName }) { return pinned }
+		if let pinnedDisplayName = current.pinnedDisplayName,
+			let pinned = all.first(where: { $0.name == pinnedDisplayName })
+		{
+			return pinned
+		}
 		let fallback = all.first ?? ("Display", CGRect(x: 0, y: 0, width: 1440, height: 900))
 		guard let pid = onMain({ NSWorkspace.shared.frontmostApplication?.processIdentifier }),
 			let windows = CGWindowListCopyWindowInfo([.optionOnScreenOnly, .excludeDesktopElements], kCGNullWindowID)
@@ -499,18 +624,19 @@ final class ComputerControl {
 		return fallback
 	}
 
-	/// The latest screenshot's mapping, or the one a screenshot taken now would have.
-	private func currentMapping() -> ScreenMapping {
-		if let mapping { return mapping }
-		let display = targetDisplay()
-		return ScreenMapping(frame: display.frame, displayName: display.name)
+	/// Never reinterpret coordinates from a stopped session on whichever monitor is frontmost now.
+	private func currentMapping() throws -> ScreenMapping {
+		guard let mapping = current.mapping else {
+			throw ControlError(message: "Take a new screenshot before using screen coordinates.")
+		}
+		return mapping
 	}
 
 	private func screenPoint(coordinate: [Double]?) throws -> CGPoint {
 		guard let coordinate, coordinate.count == 2 else {
 			throw ControlError(message: "This action needs coordinate [x, y] in screenshot pixels.")
 		}
-		return currentMapping().screenPoint(imageX: coordinate[0], imageY: coordinate[1])
+		return try currentMapping().screenPoint(imageX: coordinate[0], imageY: coordinate[1])
 	}
 
 	private func describe(coordinate: [Double]?) -> String {
@@ -521,7 +647,7 @@ final class ComputerControl {
 	// MARK: Permissions and helpers
 
 	private func requireAccessibility() throws {
-		guard AXIsProcessTrusted() else {
+		guard isTrusted() else {
 			throw ControlError(
 				message: "Bol can't control the pointer or keyboard yet: it needs Accessibility permission. "
 					+ "Tell the user to enable Bol in System Settings, Privacy & Security, Accessibility.")
@@ -537,12 +663,8 @@ final class ComputerControl {
 		}
 	}
 
-	private func pause(seconds: TimeInterval) {
-		Thread.sleep(forTimeInterval: seconds)
-	}
-
 	/// AppKit state (screens, pasteboard, frontmost app) is read on the main thread.
-	private func onMain<T>(_ work: () -> T) -> T {
-		Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
+	private func onMain<T>(_ work: () throws -> T) rethrows -> T {
+		try Thread.isMainThread ? work() : DispatchQueue.main.sync(execute: work)
 	}
 }

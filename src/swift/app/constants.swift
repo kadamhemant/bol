@@ -79,6 +79,11 @@ enum Constants {
 	/// device open (a reply right after another reuses the running engine).
 	static let speakerIdleSeconds = 3.0
 
+	/// A request with no reply yet after this long gets a spoken "I'm on it".
+	static let acknowledgeSeconds = 4.0
+	/// "I've started on it" is no longer worth saying after waiting this long for Bol to be free.
+	static let announcementExpirySeconds = 20.0
+
 	// MARK: Brain
 
 	static let maxBrainRestarts = 5

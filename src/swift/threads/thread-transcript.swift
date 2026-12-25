@@ -301,6 +301,7 @@ enum TranscriptParser {
 			return host.map { "Read \($0)" } ?? "Read a web page"
 		case "Agent", "Task": return string("description").map { "Agent: \($0)" } ?? "Ran an agent"
 		case "TodoWrite": return "Updated the plan"
+		case "mcp__bol__ask_codex": return "Asked Codex"
 		case "ToolSearch": return "Looked up tools"
 		default:
 			let display = displayName(tool: name)

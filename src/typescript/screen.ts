@@ -6,11 +6,15 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { z } from 'zod'
 import { SCREEN_MODE } from './constants'
-import { controlTools } from './control'
+import { makeControlTools, type ControlOwner } from './control'
 import { sh } from './utils'
 
 /** Frontmost app, window title and (for browsers) the current URL. */
-async function frontmostContext(): Promise<{ app: string; title: string; url: string; bounds: number[] | null }> {
+async function frontmostContext({
+	signal,
+}: {
+	signal: AbortSignal
+}): Promise<{ app: string; title: string; url: string; bounds: number[] | null }> {
 	const info = await sh({
 		cmd: [
 			'osascript',
@@ -33,6 +37,7 @@ async function frontmostContext(): Promise<{ app: string; title: string; url: st
 		],
 	})
 	const [app = '', title = '', b = ''] = info.split('\n')
+	signal.throwIfAborted()
 	let url = ''
 	try {
 		if (/chrome/i.test(app))
@@ -50,7 +55,13 @@ async function frontmostContext(): Promise<{ app: string; title: string; url: st
 	return { app, title, url, bounds: nums.length === 4 && nums.every((n) => Number.isFinite(n)) ? nums : null }
 }
 
-const makeLookAtScreen = ({ onScreen }: { onScreen: (event: { reason: string }) => void }) =>
+const makeLookAtScreen = ({
+	onScreen,
+	signal,
+}: {
+	signal: AbortSignal
+	onScreen: (event: { reason: string }) => void
+}) =>
 	tool(
 		'look_at_screen',
 		'See what the user is looking at on their Mac right now: returns a screenshot plus the frontmost app, window title and browser URL. ' +
@@ -60,12 +71,14 @@ const makeLookAtScreen = ({ onScreen }: { onScreen: (event: { reason: string }) 
 			scope: z.enum(['window', 'screen']).optional().describe('Default: window'),
 		},
 		async ({ reason, scope }) => {
+			signal.throwIfAborted()
 			onScreen({ reason })
-			const ctx = await frontmostContext()
-			const file = join(tmpdir(), `bol-screen-${Date.now()}.jpg`)
+			const ctx = await frontmostContext({ signal })
+			const file = join(tmpdir(), `bol-screen-${crypto.randomUUID()}.jpg`)
 			const args = ['screencapture', '-x', '-t', 'jpg']
 			if ((scope ?? 'window') === 'window' && ctx.bounds != null) args.push('-R', ctx.bounds.join(','))
 			args.push(file)
+			signal.throwIfAborted()
 			await sh({ cmd: args })
 			let image = ''
 			try {
@@ -99,9 +112,11 @@ const makeLookAtScreen = ({ onScreen }: { onScreen: (event: { reason: string }) 
 
 /** Bol's own tools. An SDK MCP server serves one query at a time, so each conversation makes its own. */
 export function makeBolTools({
+	owner,
 	onScreen,
 	extraTools,
 }: {
+	owner: () => ControlOwner
 	onScreen: (event: { reason: string }) => void
 	/** The thread's task tools. */
 	extraTools: ReturnType<typeof tool<any>>[]
@@ -109,6 +124,11 @@ export function makeBolTools({
 	return createSdkMcpServer({
 		name: 'bol',
 		version: '1.0.0',
-		tools: [...(SCREEN_MODE === 'off' ? [] : [makeLookAtScreen({ onScreen }), ...controlTools]), ...extraTools],
+		tools: [
+			...(SCREEN_MODE === 'off'
+				? []
+				: [makeLookAtScreen({ onScreen, signal: owner().signal }), ...makeControlTools({ owner })]),
+			...extraTools,
+		],
 	})
 }

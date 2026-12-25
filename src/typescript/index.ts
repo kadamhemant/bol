@@ -10,7 +10,6 @@ import { Command, emit, log } from './protocol'
 import {
 	closeSession,
 	continueSession,
-	ensureSession,
 	forgetThread,
 	interruptSession,
 	loadTasks,
@@ -18,14 +17,18 @@ import {
 	reloadCustomServers,
 	requestMcpStatus,
 	resetSession,
+	resumeSession,
 	say,
 	signInToServer,
-	stopTask,
+	stopTasks,
 } from './session'
 import { exhaustiveGuard } from './utils'
 
 await Promise.all([MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR].map((dir) => mkdir(dir, { recursive: true })))
 await writeFile(DEFAULT_PROMPT_FILE, BOL_PROMPT.trim() + '\n').catch(() => {})
+
+await loadTasks()
+await resumeSession()
 
 const rl = createInterface({ input: process.stdin })
 
@@ -44,11 +47,11 @@ rl.on('line', async (line) => {
 		case 'messageTask':
 			messageTask({ job: cmd.job, text: cmd.text })
 			break
-		case 'stopTask':
-			stopTask({ job: cmd.job })
+		case 'stopTasks':
+			stopTasks({ jobs: cmd.jobs })
 			break
 		case 'interrupt':
-			await interruptSession().catch((e) => log({ msg: `interrupt failed: ${e}` }))
+			interruptSession()
 			break
 		case 'reset':
 			resetSession()
@@ -64,23 +67,23 @@ rl.on('line', async (line) => {
 			await signInToServer({ name: cmd.name })
 			break
 		case 'forgetThread':
-			await forgetThread({ sessionId: cmd.sessionId })
+			forgetThread({ sessionId: cmd.sessionId })
 			break
 		case 'controlResult':
-			resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
+			await resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
 			break
 		default:
 			exhaustiveGuard(cmd)
 	}
 })
 
-rl.on('close', () => {
+function quit() {
 	closeSession()
 	process.exit(0)
-})
+}
+rl.on('close', quit)
+process.on('SIGTERM', quit) // the app stops the brain this way; what it started must stop too
 
 log({ msg: `claude code: ${CLAUDE_BINARY}` })
-await loadTasks()
-ensureSession()
 watchCustomServers({ onChange: () => void reloadCustomServers() })
 emit({ type: 'ready' })

@@ -24,6 +24,17 @@ struct VoicePane: View {
 				{
 					Toggle("", isOn: $model.config.isSilentMode).labelsHidden().toggleStyle(.switch).controlSize(.small)
 				}
+				SettingsRow("Task updates", icon: "hourglass", help: "Say how tasks are going while they run") {
+					Toggle("", isOn: $model.config.isProgressSpoken).labelsHidden().toggleStyle(.switch)
+						.controlSize(.small)
+				}
+				if model.config.isProgressSpoken {
+					SettingsRow("Check in every", icon: "timer", help: "When a task has nothing new to report") {
+						ValueSlider(value: $model.config.progressCheckInSeconds, range: 30...300, step: 30) {
+							"\(Int($0))s"
+						}
+					}
+				}
 				SettingsRow("Provider", icon: "speaker.wave.2") {
 					Select(
 						options: Self.providers,

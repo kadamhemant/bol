@@ -30,7 +30,7 @@ enum ConfigMigration {
 		}
 		// Older configs stored short model aliases.
 		let modelAliases = [
-			"opus": "claude-opus-5-5", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
+			"opus": "claude-opus-5-6", "sonnet": "claude-sonnet-5-5", "haiku": "claude-haiku-5-5",
 			"fable": "claude-fable-5-2",
 		]
 		let claudeModel = (value(key: "claudeModel") as? String).map { modelAliases[$0.lowercased()] ?? $0 }
