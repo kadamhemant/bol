@@ -151,6 +151,11 @@ mock.module('../../src/typescript/constants', () => ({
 	EFFORT: 'medium',
 	RESERVED_MCP_NAMES: ['bol'],
 	SESSION_FILE: '',
+	// Every constant these modules import: some Bun versions refuse to load one that's missing.
+	BOL_DIR: '/nonexistent',
+	WORKSPACE_DIR: '/nonexistent/workspace',
+	TASKS_FILE: '/nonexistent/tasks.jsonl',
+	TASK_STATES_FILE: '/nonexistent/task-states.json',
 	THREADS_DIR: '/nonexistent/threads',
 	CLAUDE_PROJECTS_DIR: '/nonexistent/projects',
 	THREADS_FILE: '',
