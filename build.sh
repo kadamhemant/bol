@@ -14,7 +14,11 @@ VERSION="${BOL_VERSION:-0.1.0}"
 BUILD="${BOL_BUILD:-1}"
 
 echo "→ Installing brain dependencies"
-bun install --frozen-lockfile --silent
+if ! BUN_LOG="$(bun install --frozen-lockfile 2>&1)"; then
+  print -r -- "$BUN_LOG"
+  echo "✘ Couldn't install dependencies with Bun $(bun --version 2>/dev/null || echo "(not found)"). If it's an old version, run: bun upgrade"
+  exit 1
+fi
 
 ARCHS=("$(uname -m)")
 [[ "${BOL_UNIVERSAL:-0}" == 1 ]] && ARCHS=(arm64 x86_64)
