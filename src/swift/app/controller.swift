@@ -105,16 +105,37 @@ final class Controller {
 			updateMic()
 			updateDucking()
 			onStateChange?()
-			if state == .idle, !deferredBackground.isEmpty || pendingAnnouncement != nil {
+			if state == .idle, !deferred.isEmpty {
 				DispatchQueue.main.async { [weak self] in self?.showDeferredBackground() }
 			}
 		}
 	}
 
 	/// Something Bol brings back once you're free: a reply or a task's result.
-	private enum BackgroundEvent {
-		case result(prompt: String, text: String, isError: Bool)
+	struct DeferredSpeech {
+		enum Event {
+			case result(prompt: String, text: String, isError: Bool, jobs: Set<String>)
+		}
+
+		var results: [Event] = []
+		var announcement: (text: String, at: Date, jobs: Set<String>)?
+		var isEmpty: Bool { results.isEmpty && announcement == nil }
+
+		/// Voice Stop clears everything. Menu Stop addresses jobs by id, even across duplicate names.
+		mutating func discard(jobs: Set<String>?) {
+			guard let jobs else {
+				self = DeferredSpeech()
+				return
+			}
+			results.removeAll { event in
+				switch event {
+				case .result(_, _, _, let owners): return !owners.isDisjoint(with: jobs)
+				}
+			}
+			if let announcement, !announcement.jobs.isDisjoint(with: jobs) { self.announcement = nil }
+		}
 	}
+
 	private(set) var lastReply = ""
 	/// The last reply as Claude wrote it (with its paragraphs and lists), for the voice bar.
 	private var lastReplyText = ""
@@ -137,10 +158,7 @@ final class Controller {
 	private var stops = ControlStops()
 	/// The latest request when a reply last arrived.
 	private var answeredSeq = 0
-	/// Background results and questions that arrived mid-conversation, shown once Bol is free.
-	private var deferredBackground: [BackgroundEvent] = []
-	/// "I've started on it", waiting for Bol to be free; dropped if that takes too long to still be news.
-	private var pendingAnnouncement: (text: String, at: Date)?
+	private var deferred = DeferredSpeech()
 	/// What's running, for the spoken updates.
 	private var progress = ProgressTracker()
 	private var progressTimer: Timer?
@@ -237,11 +255,11 @@ final class Controller {
 		computer.cancel(job: nil)
 		stopSpeaking()
 		if case .listening = state { abortListening() }
-		if brainTask == .working {
-			brainTask = .idle
-			brain.interrupt()
-		}
-		pendingAnnouncement = nil
+		// Claude can still have a background command running after it replied.
+		brainTask = .idle
+		answeredSeq = requestSeq
+		brain.interrupt()
+		deferred.announcement = nil
 		progress.end(id: ProgressTracker.conversationId)
 		hud.notice(title: "Stopped", icon: "stop.fill", hideAfter: 1.0)
 		goIdle(lingerSeconds: 1.0)
@@ -249,7 +267,7 @@ final class Controller {
 
 	/// One line for logs and scripted tests.
 	var debugDescription: String {
-		"state=\(state) task=\(brainTask) shown=\(isThreadShown) tasks=\(tasks.count) deferred=\(deferredBackground.count) listening=\(listening != nil) speech=\(speech != nil) mic=\(audio.isRunning)"
+		"state=\(state) task=\(brainTask) shown=\(isThreadShown) tasks=\(tasks.count) deferred=\(deferred.results.count) listening=\(listening != nil) speech=\(speech != nil) mic=\(audio.isRunning)"
 	}
 
 	/// The request on screen can be moved out of sight.
@@ -280,6 +298,7 @@ final class Controller {
 
 	func stopTasks(jobs: [String]? = nil) {
 		stops.stop(jobs: jobs)
+		deferred.discard(jobs: jobs.map { Set($0) })
 		if let jobs {
 			for job in jobs { computer.cancel(job: job) }
 		} else {
@@ -335,7 +354,6 @@ final class Controller {
 		brainTask = .working
 		isThreadShown = isShown
 		requestSeq += 1
-		brain.say(text: Self.message(text: text, files: files), seq: requestSeq)
 		follow(id: ProgressTracker.conversationId, name: nil)
 		if isShown {
 			hud.thinking(prompt: shownText, isAddedToTask: isAddedToTask)
@@ -345,6 +363,8 @@ final class Controller {
 			goIdle(lingerSeconds: 1.4)
 			acknowledgeIfSlow(seq: requestSeq)
 		}
+		// A launch failure can call handleBrain synchronously. Set up the UI before sending.
+		brain.say(text: Self.message(text: text, files: files), seq: requestSeq)
 		onStateChange?()
 	}
 
@@ -786,6 +806,7 @@ final class Controller {
 	private func handleBrain(event: BrainBridge.Event) {
 		switch event {
 		case .ready:
+			stops.resetSelections(keepingLast: brain.pendingTaskStops)
 			onBrainState?(.ready)
 		case .tool(let name, _, let job?):
 			progress.note(tool: name, id: job)  // said now and then, not shown: tasks stay out of the way
@@ -795,11 +816,11 @@ final class Controller {
 			sayProgress()
 		case .screen(_, _?):
 			showUsingComputer()
-		case .result(let text, let isError, let job?, _, _):
+		case .result(let text, let isError, let job?, _, _, _):
 			// It stays listed until the brain says it's done (a follow-up may be queued).
 			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
 			Log.info(message: "task reply\(isError ? " (error)" : "") [\(name)]: \(text)")
-			deliver(background: .result(prompt: name, text: text, isError: isError))
+			deliver(background: .result(prompt: name, text: text, isError: isError, jobs: [job]))
 			onStateChange?()
 		case .skills(let skills):
 			Log.info(message: "skills: \(skills.map(\.name).joined(separator: ", "))")
@@ -827,6 +848,7 @@ final class Controller {
 				if !tasks.contains(where: { $0.job == job }) { tasks.append((job, name)) }
 				follow(id: job, name: name)
 			case .done, .failed, .stopped:
+				if status == .stopped { deferred.discard(jobs: [job]) }
 				// A finished task's result arrives (and is removed) just before this.
 				tasks.removeAll { $0.job == job }
 				progress.end(id: job)
@@ -866,12 +888,12 @@ final class Controller {
 			computer.cancel()
 			stops = ControlStops()
 			brainTask = .idle
-			pendingAnnouncement = nil
+			deferred.announcement = nil
 			progress.removeAll()
 			if state == .thinking { goIdle() }
 			guard !tasks.isEmpty else { return }
 			tasks.removeAll()
-			deferredBackground.removeAll()
+			deferred.results.removeAll()
 			onStateChange?()
 			hud.error(title: "Tasks stopped", detail: "Bol's brain restarted, so they didn't finish.")
 		case .tool(let name, let summary, nil):
@@ -883,10 +905,11 @@ final class Controller {
 			activity = "Looking at your screen"
 			onStateChange?()
 			if state == .thinking { hud.looking(reason: reason) } else { showUsingComputer() }
-		case .result(let text, let isError, nil, let isDelegated, let seq):
+		case .result(let text, let isError, nil, let isDelegated, let seq, let jobs):
 			if let seq, seq <= stops.throughSeq { return }
+			if jobs.contains(where: { stops.contains(job: $0) }) { return }
 			answeredSeq = max(answeredSeq, seq ?? requestSeq)
-			if answeredSeq == requestSeq { pendingAnnouncement = nil }
+			if answeredSeq == requestSeq { deferred.announcement = nil }
 			// Even an error can have a queued turn behind it. Only local launch failures lack an idle.
 			if seq == nil {
 				brainTask = .idle
@@ -895,16 +918,16 @@ final class Controller {
 			Log.info(message: "reply\(isError ? " (error)" : "")\(isDelegated ? " (handed to a task)" : ""): \(text)")
 			if !isThreadShown, isDelegated, !isError {
 				// What Bol started, in its own words; the task reports when it's done.
-				announce(text: SpeechText.cleaned(text: text).isEmpty ? "On it." : text)
+				announce(text: SpeechText.cleaned(text: text).isEmpty ? "On it." : text, jobs: jobs)
 				return
 			}
 			if case .listening = state {
 				// You're talking or dictating: it waits until you're done.
-				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError))
+				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs))
 				return
 			}
 			if !isThreadShown {
-				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError))
+				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs))
 				return
 			}
 			if config.isSilentMode {
@@ -926,19 +949,19 @@ final class Controller {
 	}
 
 	/// Shows a background result now, or once Bol isn't listening or speaking.
-	private func deliver(background event: BackgroundEvent) {
-		deferredBackground.append(event)
+	private func deliver(background event: DeferredSpeech.Event) {
+		deferred.results.append(event)
 		if state == .idle { showDeferredBackground() }
 	}
 
 	private func showDeferredBackground() {
 		guard state == .idle, listening == nil else { return }
-		guard !deferredBackground.isEmpty else {
+		guard !deferred.results.isEmpty else {
 			sayAnnouncement()
 			return
 		}
-		switch deferredBackground.removeFirst() {
-		case .result(let prompt, let text, let isError):
+		switch deferred.results.removeFirst() {
+		case .result(let prompt, let text, let isError, _):
 			if isError {
 				hud.error(title: "Didn't work out", detail: "\(prompt): \(text)")
 			} else if !config.isSilentMode {
@@ -956,7 +979,7 @@ final class Controller {
 					hideAfter: readingSeconds(text: reply) + 2)
 			}
 			// Several finished at once: show the next after this one has been read.
-			if !deferredBackground.isEmpty {
+			if !deferred.results.isEmpty {
 				DispatchQueue.main.asyncAfter(deadline: .now() + readingSeconds(text: text) + 2.5) { [weak self] in
 					self?.showDeferredBackground()
 				}
@@ -967,14 +990,14 @@ final class Controller {
 	// MARK: Spoken updates
 
 	/// Says that work has started, now or as soon as Bol is free.
-	private func announce(text: String) {
-		pendingAnnouncement = (text, Date())
+	private func announce(text: String, jobs: Set<String> = []) {
+		deferred.announcement = (text, Date(), jobs)
 		if state == .idle { showDeferredBackground() }
 	}
 
 	private func sayAnnouncement() {
-		guard let pending = pendingAnnouncement else { return }
-		pendingAnnouncement = nil
+		guard let pending = deferred.announcement else { return }
+		deferred.announcement = nil
 		guard Date().timeIntervalSince(pending.at) < Constants.announcementExpirySeconds else { return }
 		say(update: pending.text, about: lastPrompt)
 	}
@@ -1008,8 +1031,7 @@ final class Controller {
 			progressTimer = nil
 			return
 		}
-		guard config.isProgressSpoken, state == .idle, listening == nil, deferredBackground.isEmpty,
-			pendingAnnouncement == nil,
+		guard config.isProgressSpoken, state == .idle, listening == nil, deferred.isEmpty,
 			!isPlayingSample, !(hud.model.isVisible && hud.model.phase == .replied),
 			let update = progress.next(now: Date(), checkInSeconds: config.progressCheckInSeconds)
 		else { return }

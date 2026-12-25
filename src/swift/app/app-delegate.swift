@@ -218,6 +218,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		return true
 	}
 
+	func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+		guard let controller = session?.controller else { return .terminateNow }
+		controller.computer.cancelAndDrain { sender.reply(toApplicationShouldTerminate: true) }
+		controller.brain.stop()
+		return .terminateLater
+	}
+
 	func applicationWillTerminate(_ notification: Notification) {
 		session?.controller.computer.cancel()
 		session?.controller.brain.stop()

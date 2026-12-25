@@ -20,7 +20,6 @@ import {
 	resumeSession,
 	say,
 	signInToServer,
-	stopTask,
 	stopTasks,
 } from './session'
 import { exhaustiveGuard } from './utils'
@@ -51,9 +50,6 @@ rl.on('line', async (line) => {
 		case 'stopTasks':
 			stopTasks({ jobs: cmd.jobs })
 			break
-		case 'stopTask':
-			stopTask({ job: cmd.job })
-			break
 		case 'interrupt':
 			interruptSession()
 			break
@@ -74,7 +70,7 @@ rl.on('line', async (line) => {
 			forgetThread({ sessionId: cmd.sessionId })
 			break
 		case 'controlResult':
-			resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
+			await resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
 			break
 		default:
 			exhaustiveGuard(cmd)

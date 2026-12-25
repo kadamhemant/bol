@@ -17,10 +17,14 @@ type ControlResult = { text: string; isError: boolean; images: string[] }
 let controlSeq = 0
 const pendingControls = new Map<string, (result: ControlResult) => void>()
 
-export function resolveControl({ id, ...result }: { id: string } & ControlResult) {
+export async function resolveControl({ id, ...result }: { id: string } & ControlResult) {
 	const resolve = pendingControls.get(id)
 	pendingControls.delete(id)
-	resolve?.(result)
+	if (resolve != null) resolve(result)
+	else {
+		// Cancellation and timeouts can beat Swift's reply. No caller remains to read the JPEGs.
+		for (const path of result.images) await unlink(path).catch(() => {})
+	}
 }
 
 export type ControlOwner = {

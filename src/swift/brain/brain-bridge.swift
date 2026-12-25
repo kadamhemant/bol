@@ -10,7 +10,9 @@ final class BrainBridge {
 		/// A running task has something to tell the user before it's done.
 		case progress(text: String, job: String)
 		/// `isDelegated`: the thread's turn only handed the request to a task, so the reply is an acknowledgement.
-		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int? = nil)
+		case result(
+			text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int? = nil,
+			delegatedJobs: Set<String> = [])
 		/// The turn stopped by an interrupt has ended; it carries no answer.
 		case interrupted(seq: Int)
 		/// The conversation has nothing left to do, as of request number `seq`.
@@ -88,6 +90,8 @@ final class BrainBridge {
 	private var stdin: FileHandle?
 	private var buffer = Data()
 	private var restartCount = 0
+	/// Stops sent to this process can already be in the pipe when ready arrives.
+	private(set) var pendingTaskStops = 0
 
 	init(config: Config) { settings = LaunchSettings(config: config) }
 
@@ -150,6 +154,7 @@ final class BrainBridge {
 		do {
 			try process.run()
 			self.process = process
+			pendingTaskStops = 0
 			stdin = inPipe.fileHandleForWriting
 			Log.info(message: "brain: started \(executable.path)")
 		} catch {
@@ -185,10 +190,17 @@ final class BrainBridge {
 	}
 
 	/// `seq` numbers the request, so a late `idle` for an earlier one can be told apart.
-	func say(text: String, seq: Int) { send(command: .say(text: text, seq: seq)) }
+	func say(text: String, seq: Int) {
+		// A failed launch already reported its error. A failed write has no idle coming either.
+		if !send(command: .say(text: text, seq: seq)), process != nil {
+			onEvent?(.result(text: "I couldn't send that request.", isError: true, job: nil, isDelegated: false))
+		}
+	}
 	/// A follow-up for a task (from the Threads window); a finished task picks up its session again.
 	func message(task job: String, text: String) { send(command: .messageTask(job: job, text: text)) }
-	func stopTasks(jobs: [String]?) { send(command: .stopTasks(jobs: jobs)) }
+	func stopTasks(jobs: [String]?) {
+		if send(command: .stopTasks(jobs: jobs)) { pendingTaskStops += 1 }
+	}
 	/// Starts an MCP server's sign-in; the brain opens its page in the browser.
 	func signIn(server name: String) { send(command: .mcpSignIn(name: name)) }
 	/// The user deleted this thread: the brain lets go of it and its tasks (a new one starts if it was current).
@@ -198,9 +210,15 @@ final class BrainBridge {
 	/// Result ids restart at c1 in every brain. Never send an old completion to its successor.
 	func controlReply(id: String) -> (ControlResult) -> Void {
 		{ [weak self, weak process] result in
-			guard let process, self?.process === process else { return }
-			self?.send(
-				command: .controlResult(id: id, text: result.text, isError: result.isError, images: result.imagePaths))
+			guard let self, let process, self.process === process, process.isRunning,
+				self.send(
+					command: .controlResult(
+						id: id, text: result.text, isError: result.isError, images: result.imagePaths))
+			else {
+				// No brain is left to consume these temporary screenshots.
+				for path in result.imagePaths { try? FileManager.default.removeItem(atPath: path) }
+				return
+			}
 		}
 	}
 
@@ -272,7 +290,7 @@ final class BrainBridge {
 		case tool(name: String, summary: String, job: String?)
 		case progress(text: String, job: String)
 		case text(String)
-		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int)
+		case result(text: String, isError: Bool, job: String?, isDelegated: Bool, seq: Int, delegatedJobs: Set<String>)
 		case interrupted(seq: Int)
 		case idle(seq: Int)
 		case control(id: String, action: ControlAction, owner: ControlOwner)
@@ -292,7 +310,8 @@ final class BrainBridge {
 				mcpSignInDone, log
 		}
 		private enum Key: String, CodingKey {
-			case type, name, summary, text, isError, isInterrupted, isDelegated, id, reason, msg, job, seq,
+			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
+				seq,
 				action, servers,
 				problems, status, skills, url, error
 		}
@@ -317,7 +336,8 @@ final class BrainBridge {
 				self = .result(
 					text: try c.decode(String.self, forKey: .text), isError: try c.decode(Bool.self, forKey: .isError),
 					job: job, isDelegated: try c.decodeIfPresent(Bool.self, forKey: .isDelegated) ?? false,
-					seq: try c.decode(Int.self, forKey: .seq))
+					seq: try c.decode(Int.self, forKey: .seq),
+					delegatedJobs: try c.decodeIfPresent(Set<String>.self, forKey: .delegatedJobs) ?? [])
 			case .idle: self = .idle(seq: try c.decode(Int.self, forKey: .seq))
 			case .mcpStatus:
 				self = .mcpStatus(
@@ -349,11 +369,18 @@ final class BrainBridge {
 		}
 	}
 
-	private func send(command: Command) {
+	@discardableResult
+	private func send(command: Command) -> Bool {
 		if process == nil { start() }
-		guard let stdin, var data = try? Self.encoder.encode(command) else { return }
+		guard let stdin, var data = try? Self.encoder.encode(command) else { return false }
 		data.append(0x0A)
-		stdin.write(data)
+		do {
+			try stdin.write(contentsOf: data)
+			return true
+		} catch {
+			Log.info(message: "brain: write failed \(error)")
+			return false
+		}
 	}
 
 	private func consume(data: Data) {
@@ -377,12 +404,17 @@ final class BrainBridge {
 		case .tool(let name, let summary, let job): onEvent?(.tool(name: name, summary: summary, job: job))
 		case .progress(let text, let job): onEvent?(.progress(text: text, job: job))
 		case .text: break  // interim narration; only the final result is spoken
-		case .result(let text, let isError, let job, let isDelegated, let seq):
-			onEvent?(.result(text: text, isError: isError, job: job, isDelegated: isDelegated, seq: seq))
+		case .result(let text, let isError, let job, let isDelegated, let seq, let delegatedJobs):
+			onEvent?(
+				.result(
+					text: text, isError: isError, job: job, isDelegated: isDelegated, seq: seq,
+					delegatedJobs: delegatedJobs))
 		case .interrupted(let seq): onEvent?(.interrupted(seq: seq))
 		case .idle(let seq): onEvent?(.idle(seq: seq))
 		case .control(let id, let action, let owner): onEvent?(.control(id: id, action: action, owner: owner))
-		case .tasksStopped: onEvent?(.tasksStopped)
+		case .tasksStopped:
+			pendingTaskStops = max(0, pendingTaskStops - 1)
+			onEvent?(.tasksStopped)
 		case .cancelControl(let job): onEvent?(.cancelControl(job: job))
 		case .mcpStatus(let report): onEvent?(.mcpStatus(report))
 		case .task(let job, let name, let status): onEvent?(.task(job: job, name: name, status: status))

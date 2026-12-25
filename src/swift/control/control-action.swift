@@ -64,6 +64,10 @@ struct ControlStops {
 		selections.append(jobs.map { Set($0) })
 	}
 
+	mutating func resetSelections(keepingLast count: Int) {
+		selections = Array(selections.suffix(count))
+	}
+
 	mutating func acknowledge() {
 		if !selections.isEmpty { selections.removeFirst() }
 	}

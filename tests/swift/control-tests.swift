@@ -201,3 +201,82 @@ import Testing
 		#expect(!stops.contains(owner: other))
 	}
 }
+
+extension ControlCancellationTests {
+	@Test func shutdownDrainsKeyReleasesAndAllowsMainThreadCleanup() async {
+		let (events, stream) = AsyncStream<CGEventType>.makeStream()
+		let computer = ComputerControl(sendEvent: { stream.yield($0.type) }, isTrusted: { true })
+		var isSending = false
+		computer.onSendingKeys = { isSending = $0 }
+		computer.perform(action: ControlAction(name: .holdKey, text: "shift+a", duration: 10), owner: task) {
+			#expect($0.isError)
+		}
+		var iterator = events.makeAsyncIterator()
+		#expect(await iterator.next() == .flagsChanged)
+		#expect(await iterator.next() == .keyDown)
+		#expect(isSending)
+		await withCheckedContinuation { done in
+			computer.cancelAndDrain { done.resume() }
+		}
+		#expect(!isSending)
+		stream.finish()
+		#expect(await iterator.next() == .keyUp)
+		#expect(await iterator.next() == .flagsChanged)
+		#expect(await iterator.next() == nil)
+	}
+
+	@Test func refusesToGuessWhichMonitorOldCoordinatesReferTo() async {
+		let computer = ComputerControl(sendEvent: { _ in Issue.record("Unexpected input") }, isTrusted: { true })
+		_ = await enqueue(ControlAction(name: .wait, duration: 0), on: computer, owner: foreground)
+		computer.cancel(job: nil)
+		for owner in [foreground, task, other] {
+			let action = ControlAction(name: .mouseMove, coordinate: [12, 34])
+			let result = await enqueue(action, on: computer, owner: owner)
+			#expect(result.isError)
+			#expect(result.text.contains("screenshot"))
+		}
+	}
+}
+
+extension ControlStopTests {
+	@Test func readyDropsOrphanedStopsButKeepsStopsSentToTheNewBrain() {
+		var stops = ControlStops()
+		stops.throughSeq = 5
+		stops.stop(jobs: nil)
+		stops.stop(jobs: ["new"])
+		stops.resetSelections(keepingLast: 1)
+		#expect(!stops.contains(job: "other"))
+		#expect(stops.contains(job: "new"))
+		#expect(stops.throughSeq == 5)
+		stops.acknowledge()
+		#expect(!stops.contains(job: "new"))
+	}
+
+	@Test func onlyVoiceStopDiscardsUnrelatedSpeech() {
+		var deferred = Controller.DeferredSpeech()
+		deferred.results = [
+			.result(prompt: "same", text: "one", isError: false, jobs: ["one"]),
+			.result(prompt: "same", text: "two", isError: false, jobs: ["two"]),
+			.result(prompt: "user", text: "reply", isError: false, jobs: []),
+		]
+		deferred.announcement = ("started two", Date(), ["two"])
+		deferred.discard(jobs: ["one"])
+		#expect(deferred.results.count == 2)
+		#expect(deferred.announcement?.text == "started two")
+		deferred.discard(jobs: ["two"])
+		#expect(deferred.results.count == 1)
+		#expect(deferred.announcement == nil)
+		deferred.announcement = ("working", Date(), [])
+		deferred.discard(jobs: nil)
+		#expect(deferred.isEmpty)
+	}
+
+	@Test func staleControlReplyDisposesOfTemporaryScreenshots() throws {
+		let brain = BrainBridge(config: Config())
+		let reply = brain.controlReply(id: "c1")
+		let file = FileManager.default.temporaryDirectory.appendingPathComponent("bol-screen-\(UUID()).jpg")
+		try Data("test".utf8).write(to: file, options: .withoutOverwriting)
+		reply(ControlResult(text: "stale", imagePaths: [file.path]))
+		#expect(!FileManager.default.fileExists(atPath: file.path))
+	}
+}

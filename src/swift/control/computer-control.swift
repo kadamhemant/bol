@@ -103,6 +103,21 @@ final class ComputerControl {
 		for job in sessions.keys { cancel(job: job) }
 	}
 
+	/// Give the worker time to release keys and modifiers on quit. Main must stay free for onMain.
+	func cancelAndDrain(completion: @escaping () -> Void) {
+		cancel()
+		// AppKit enters a modal run loop for terminateLater. The deadline must also run in that mode.
+		let timeout = Timer(timeInterval: 0.5, repeats: false) { _ in completion() }
+		RunLoop.main.add(timeout, forMode: .common)
+		queue.async {
+			DispatchQueue.main.async {
+				guard timeout.isValid else { return }
+				timeout.invalidate()
+				completion()
+			}
+		}
+	}
+
 	// MARK: Actions
 
 	private func run(action: ControlAction) throws -> ControlResult {
@@ -160,7 +175,7 @@ final class ComputerControl {
 		case .holdKey:
 			return try holdKey(action: action)
 		case .cursorPosition:
-			let point = currentMapping().imagePoint(screen: cursorLocation)
+			let point = try currentMapping().imagePoint(screen: cursorLocation)
 			return ControlResult(text: "The pointer is at (\(Int(point.x)), \(Int(point.y))).")
 		case .openApplication:
 			return try openApplication(name: action.app)
@@ -236,7 +251,7 @@ final class ComputerControl {
 		guard let region, region.count == 4 else {
 			throw ControlError(message: "zoom needs region [x0, y0, x1, y1] in screenshot pixels.")
 		}
-		let mapping = currentMapping()
+		let mapping = try currentMapping()
 		let a = mapping.screenPoint(imageX: min(region[0], region[2]), imageY: min(region[1], region[3]))
 		let b = mapping.screenPoint(imageX: max(region[0], region[2]), imageY: max(region[1], region[3]))
 		let rect = CGRect(x: a.x, y: a.y, width: max(b.x - a.x, 8), height: max(b.y - a.y, 8))
@@ -557,6 +572,7 @@ final class ComputerControl {
 		}
 		if name.lowercased() == "auto" {
 			current.pinnedDisplayName = nil
+			current.mapping = nil
 			return ControlResult(text: "Following the frontmost window's display again. Take a screenshot to see it.")
 		}
 		let all = displays()
@@ -566,6 +582,7 @@ final class ComputerControl {
 		}
 		try current.check()
 		current.pinnedDisplayName = match.name
+		current.mapping = nil
 		return ControlResult(text: "Switched to \(match.name). Take a screenshot to see it.")
 	}
 
@@ -607,18 +624,19 @@ final class ComputerControl {
 		return fallback
 	}
 
-	/// The latest screenshot's mapping, or the one a screenshot taken now would have.
-	private func currentMapping() -> ScreenMapping {
-		if let mapping = current.mapping { return mapping }
-		let display = targetDisplay()
-		return ScreenMapping(frame: display.frame, displayName: display.name)
+	/// Never reinterpret coordinates from a stopped session on whichever monitor is frontmost now.
+	private func currentMapping() throws -> ScreenMapping {
+		guard let mapping = current.mapping else {
+			throw ControlError(message: "Take a new screenshot before using screen coordinates.")
+		}
+		return mapping
 	}
 
 	private func screenPoint(coordinate: [Double]?) throws -> CGPoint {
 		guard let coordinate, coordinate.count == 2 else {
 			throw ControlError(message: "This action needs coordinate [x, y] in screenshot pixels.")
 		}
-		return currentMapping().screenPoint(imageX: coordinate[0], imageY: coordinate[1])
+		return try currentMapping().screenPoint(imageX: coordinate[0], imageY: coordinate[1])
 	}
 
 	private func describe(coordinate: [Double]?) -> String {

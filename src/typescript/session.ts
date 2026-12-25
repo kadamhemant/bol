@@ -42,7 +42,7 @@ import { exhaustiveGuard } from './utils'
 
 class InputQueue implements AsyncIterable<SDKUserMessage> {
 	private items: SDKUserMessage[] = []
-	private waiter: ((r: IteratorResult<SDKUserMessage>) => void) | null = null
+	private wake: (() => void) | null = null
 	private isClosed = false
 	push({ text, uuid }: { text: string; uuid?: SDKUserMessage['uuid'] }) {
 		if (this.isClosed) return
@@ -52,28 +52,23 @@ class InputQueue implements AsyncIterable<SDKUserMessage> {
 			message: { role: 'user', content: text },
 			parent_tool_use_id: null,
 		}
-		if (this.waiter != null) {
-			const w = this.waiter
-			this.waiter = null
-			w({ value: msg, done: false })
-		} else this.items.push(msg)
+		this.items.push(msg)
+		this.wake?.()
 	}
 	close() {
 		this.isClosed = true
 		this.items = []
-		if (this.waiter != null) {
-			const w = this.waiter
-			this.waiter = null
-			w({ value: undefined as any, done: true })
-		}
+		this.wake?.()
 	}
 	[Symbol.asyncIterator](): AsyncIterator<SDKUserMessage> {
 		return {
-			next: () => {
+			next: async () => {
+				// A say and Stop can arrive in the same read. Check again after waking the SDK.
+				if (!this.isClosed && this.items.length === 0)
+					await new Promise<void>((resolve) => (this.wake = resolve))
+				this.wake = null
 				const item = this.items.shift()
-				if (item != null) return Promise.resolve({ value: item, done: false })
-				if (this.isClosed) return Promise.resolve({ value: undefined as any, done: true })
-				return new Promise((resolve) => (this.waiter = resolve))
+				return item == null ? { done: true, value: undefined } : { done: false, value: item }
 			},
 		}
 	}
@@ -92,17 +87,31 @@ const TASK_HANDOFF_TOOLS = ['mcp__bol__start_task', 'mcp__bol__message_task']
 const archive = makeThreadArchive()
 
 /** One logical thread survives replacement SDK queries. Fresh threads never share a null identity. */
-type Thread = { id: string | null; notes: string[] }
+type Thread = { id: string | null; notes: Note[]; lastActivityAt: number }
 const threads = new Map<string, Thread>()
 function threadFor({ id }: { id: string | null }): Thread {
-	if (id == null) return { id, notes: [] }
-	const thread = threads.get(id) ?? { id, notes: [] }
+	const thread = (id == null ? null : threads.get(id)) ?? { id, notes: [], lastActivityAt: Date.now() }
+	if (id == null) return thread
 	threads.set(id, thread)
 	return thread
 }
 let activeThread = threadFor({ id: null })
 
-type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; seq: number }
+// Several requests can fail separately. Put their notes back in creation order, ahead of newer ones.
+type Note = { order: number; text: string }
+let noteOrder = 0
+function addNote({ thread, text }: { thread: Thread; text: string }) {
+	thread.notes.push({ order: ++noteOrder, text })
+}
+
+function restoreNotes({ requests }: { requests: Request[] }) {
+	const notes = requests.flatMap((request) => request.notes)
+	if (notes.length === 0) return
+	activeThread.notes.push(...notes)
+	activeThread.notes.sort((a, b) => a.order - b.order)
+}
+
+type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; notes: Note[]; seq: number }
 
 /** One SDK query: the thread (`job` null), or a task (`job` is its task id). */
 class Conversation {
@@ -114,10 +123,14 @@ class Conversation {
 	/** Set for a task: its name. */
 	readonly taskName: string | null
 	sessionId: string | null = null
-	/** When the conversation last did anything (epoch ms), for the one-day idle rule. */
-	lastActivityAt = Date.now()
 	get isBusy() {
-		return this.pending.length > 0 || this.lastResult != null || this.isIdleCompacting || this.liveTaskCount > 0
+		return (
+			this.isRunning ||
+			this.pending.length > 0 ||
+			this.lastResult != null ||
+			this.isIdleCompacting ||
+			this.liveTaskCount > 0
+		)
 	}
 	private query: Query | null = null
 	private isClosed = false
@@ -127,16 +140,18 @@ class Conversation {
 	private bolTools: ReturnType<typeof makeBolTools>
 	/** This turn handed work to a task, so its reply is only an acknowledgement. */
 	private hasDelegated = false
+	readonly delegatedJobs = new Set<string>()
 	/** What the model has said since its last tool call this turn; together they are the answer. */
 	private answerParts: string[] = []
 	/** The latest request's sequence number, echoed in `idle` so the app can tell a stale one. */
 	private seq = 0
 	/** Whether this Claude Code reports session state; older ones don't, and a result then means idle. */
 	private hasStateEvents = false
+	private isRunning = false
 	/** Claude Code's own background tasks (long shell commands it moved aside) still running. */
 	private liveTaskCount = 0
 	/** A job's interim reply while its tasks still run ("still searching…"), delivered if nothing newer comes. */
-	private heldResult: { text: string; isError: boolean; result?: SDKResultMessage } | null = null
+	private heldResult: { text: string; answered: Request[]; possiblyFolded: number } | null = null
 	private heldTimer: ReturnType<typeof setTimeout> | null = null
 	/** This turn's API call was rejected for auth (e.g. another Claude Code rotated the shared login). */
 	private isAuthFailed = false
@@ -178,19 +193,24 @@ class Conversation {
 	}
 
 	/** `context` is sent ahead of the request (notes about background work) but isn't part of it. */
-	say({ text, context, seq }: { text: string; context: string[]; seq: number }) {
+	say({ text, context, seq }: { text: string; context: Note[]; seq: number }) {
 		this.cancelIdleCompact()
 		this.seq = seq
-		const request = { uuid: crypto.randomUUID(), text, input: [...context, text].join('\n\n'), seq }
+		if (this.job == null) activeThread.lastActivityAt = Date.now()
+		const request = {
+			uuid: crypto.randomUUID(),
+			text,
+			notes: context,
+			input: [...context.map((note) => note.text), text].join('\n\n'),
+			seq,
+		}
 		this.pending.push(request)
 		// A user message must never be folded into the silent /compact turn.
 		if (!this.isIdleCompacting) this.input.push({ text: request.input, uuid: request.uuid })
 	}
 
 	interrupt() {
-		// Query.interrupt() leaves still_queued messages runnable, even some already dequeued.
-		// Retire this process synchronously. A later say resumes the transcript on a new query.
-		void this.query?.interrupt().catch(() => {})
+		// Stop accepting events now. A later say resumes on a new query while this process exits.
 		this.close()
 		emit({ type: 'result', seq: this.seq, text: '', isError: true, isInterrupted: true })
 	}
@@ -199,15 +219,24 @@ class Conversation {
 		this.closing.abort()
 		this.emit({ type: 'cancelControl' })
 		this.input.close()
-		try {
-			this.query?.close()
-		} catch {}
+		const q = this.query
 		this.query = null
+		if (q == null) return
+		// SDK 0.3.319 writes cancel_queued before close ends stdin, but its declarations omit the
+		// option. Plain interrupt leaves queued turns runnable during the CLI's shutdown grace period.
+		try {
+			const cli = q as Query & { interrupt(options: { cancelQueued: true }): Promise<unknown> }
+			void cli.interrupt({ cancelQueued: true }).catch(() => {})
+		} catch {}
+		try {
+			q.close()
+		} catch {}
 	}
 
 	close() {
 		if (this.isClosed) return
 		this.isClosed = true
+		if (this.job == null) restoreNotes({ requests: this.pending })
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.cancelIdleCompact()
 		this.closeQuery()
@@ -275,12 +304,16 @@ class Conversation {
 			const { q, custom } = started
 			for await (const m of q) {
 				if (this.isClosed) break
-				this.lastActivityAt = Date.now()
+				if (this.job == null) activeThread.lastActivityAt = Date.now()
 				switch (m.type) {
 					case 'system':
 						if (m.subtype === 'background_tasks_changed') {
 							this.liveTaskCount = m.tasks.length
 							if (this.liveTaskCount === 0) this.releaseHeldResult()
+							else if (this.heldTimer != null) {
+								clearTimeout(this.heldTimer)
+								this.heldTimer = null
+							}
 							break
 						}
 						if (m.subtype === 'compact_boundary') {
@@ -294,6 +327,7 @@ class Conversation {
 						if (m.subtype === 'session_state_changed') {
 							// The authoritative "nothing left to do", unlike a result, which queued requests follow.
 							this.hasStateEvents = true
+							this.isRunning = m.state !== 'idle'
 							if (m.state === 'idle') this.idle()
 							break
 						}
@@ -372,6 +406,10 @@ class Conversation {
 								msg: `result ${m.subtype}${this.job == null ? '' : ` job=${this.job}`}`,
 							})
 						if (this.isIdleCompacting) {
+							if (m.origin?.kind === 'task-notification') {
+								this.answerParts = []
+								break
+							}
 							this.isIdleCompacting = false
 							for (const request of this.pending)
 								this.input.push({ text: request.input, uuid: request.uuid })
@@ -451,11 +489,14 @@ class Conversation {
 			}
 			log({ msg: `session error${this.job == null ? '' : ` (job ${this.job})`}: ${e}` })
 			this.isIdleCompacting = false
-			this.finished({ text: 'Sorry, my connection to Claude failed.', isError: true })
-			if (this.job == null && foreground === this) {
+			const text = 'Sorry, my connection to Claude failed.'
+			if (this.job != null) {
+				this.finished({ text, isError: true })
+			} else if (foreground === this) {
 				this.close()
 				foreground = null
-				if (this.hasStateEvents) emit({ type: 'idle', seq: this.seq })
+				emit({ type: 'result', text, isError: true, seq: this.seq })
+				emit({ type: 'idle', seq: this.seq })
 			}
 		}
 	}
@@ -467,11 +508,14 @@ class Conversation {
 		this.bolTools = this.makeTools()
 		this.input = new InputQueue()
 		this.hasStateEvents = false
+		this.isRunning = false
 		this.lastResult = null
 		this.heldResult = null
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.heldTimer = null
 		this.hasDelegated = false
+		this.delegatedJobs.clear()
+		this.answerParts = []
 		this.liveTaskCount = 0
 		this.sessionId = null
 		for (const request of this.pending) this.input.push({ text: request.input, uuid: request.uuid })
@@ -586,14 +630,39 @@ class Conversation {
 			this.heldTimer = null
 			const held = this.heldResult
 			this.heldResult = null
-			if (held != null && !this.isClosed) this.finished(held)
+			if (held == null || this.isClosed) return
+			// Idle may already have folded the remaining inputs. If a turn is still running,
+			// let its result or idle settle them instead of closing on a live follow-up.
+			if (!this.isRunning) held.answered.push(...this.pending.splice(0, held.possiblyFolded))
+			this.deliver({
+				text: held.text,
+				isError: false,
+				answered: held.answered,
+				possiblyFolded: this.isRunning ? held.possiblyFolded : 0,
+			})
 		}, 60_000)
 	}
 
 	private finished({ text, isError, result }: { text: string; isError: boolean; result?: SDKResultMessage }) {
+		// A notification may finish a held answer, or have a user input folded into it. On its
+		// own it answers nothing, even if a follow-up is waiting when the notification arrives.
+		const ids = result?.user_message_uuids ?? []
+		const index = this.pending.findLastIndex((r) => ids.includes(r.uuid) || r.uuid === result?.user_message_uuid)
+		const isNotification = result?.origin?.kind === 'task-notification' && index < 0
+		const held = this.heldResult
+		if (isNotification && held == null && this.pending.length > 0) return
+
+		// A lost connection ends the whole queue. Older CLIs answer in order and may fold
+		// additional sends into a turn. Never fold a known queued send or a later follow-up.
+		const count = result == null ? this.pending.length : Math.max(isNotification ? 0 : 1, index + 1)
+		const answered = held?.answered ?? []
+		answered.push(...this.pending.splice(0, count))
+		let possiblyFolded = 0
+		if (isNotification) possiblyFolded = held?.possiblyFolded ?? 0
+		else if (result?.user_message_uuids == null)
+			possiblyFolded = Math.max(0, this.pending.length - (result?.queued_turn_count ?? 0))
 		if (this.job != null && this.liveTaskCount > 0 && !isError) {
-			// Claude Code is still running a command it moved aside; its real answer comes later.
-			this.heldResult = { text, isError, result }
+			this.heldResult = { text, answered, possiblyFolded }
 			log({
 				msg: `job ${this.job}: interim reply while ${this.liveTaskCount} task(s) run: ${text.slice(0, 120)}`,
 			})
@@ -602,18 +671,37 @@ class Conversation {
 		this.heldResult = null
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.heldTimer = null
-		// Modern CLIs identify the inputs consumed together. Older ones answer in order,
-		// and may fold remaining inputs into this answer without a separate result.
-		const last = result?.user_message_uuids?.at(-1) ?? result?.user_message_uuid
-		const index = this.pending.findIndex((request) => request.uuid === last)
-		// A lost connection (no SDK result) ends the entire queue.
-		const answered = this.pending.splice(0, result == null ? this.pending.length : Math.max(1, index + 1))
+		this.deliver({ text, isError, answered, possiblyFolded })
+	}
+
+	private deliver({
+		text,
+		isError,
+		answered,
+		possiblyFolded,
+	}: {
+		text: string
+		isError: boolean
+		answered: Request[]
+		possiblyFolded: number
+	}) {
+		if (isError && this.job == null) restoreNotes({ requests: answered })
 		const seq = answered.at(-1)?.seq ?? this.seq
-		const possiblyFolded = result?.user_message_uuids == null ? this.pending.length : 0
 		this.lastResult = { isError, seq, possiblyFolded }
-		const isDelegated = this.hasDelegated
+		const isDelegated = this.hasDelegated || this.delegatedJobs.size > 0
 		this.hasDelegated = false
-		this.emit({ type: 'result', seq, text, isError, ...(isDelegated ? { isDelegated: true } : {}) })
+		const delegatedJobs = [...this.delegatedJobs]
+		this.delegatedJobs.clear()
+		// Menu Stop can be acknowledged before the thread says it started the stopped job.
+		if (isError || !delegatedJobs.some((id) => tasks.get(id)?.status === 'stopped')) {
+			this.emit({
+				type: 'result',
+				seq,
+				text,
+				isError,
+				...(isDelegated ? { isDelegated: true, delegatedJobs } : {}),
+			})
+		}
 		if (this.job == null) {
 			if (!this.hasStateEvents && this.pending.length === 0) this.idle()
 			return
@@ -623,10 +711,16 @@ class Conversation {
 	}
 
 	private idle() {
-		if (this.lastResult == null || this.heldResult != null || this.isIdleCompacting) return
+		if (this.heldResult != null) {
+			this.heldResult.answered.push(...this.pending.splice(0, this.heldResult.possiblyFolded))
+			this.heldResult.possiblyFolded = 0
+			return
+		}
+		if (this.lastResult == null || this.isIdleCompacting) return
 		const { isError, seq, possiblyFolded } = this.lastResult
 		this.lastResult = null
 		const folded = this.pending.splice(0, possiblyFolded)
+		if (isError && this.job == null) restoreNotes({ requests: folded })
 		if (this.pending.length > 0) return
 		if (this.job == null) {
 			this.armIdleCompact()
@@ -735,9 +829,10 @@ function taskFinished({
 		return
 	}
 	task.result = text
-	task.thread.notes.push(
-		`[Task "${task.name}" ${isError ? 'failed' : 'finished'}; the user was already told, so don't repeat it unless asked. Last request: "${request}". Result: ${text}]`,
-	)
+	addNote({
+		thread: task.thread,
+		text: `[Task "${task.name}" ${isError ? 'failed' : 'finished'}; the user was already told, so don't repeat it unless asked. Last request: "${request}". Result: ${text}]`,
+	})
 }
 
 function finishTaskSession({ conversation, isError }: { conversation: Conversation; isError: boolean }) {
@@ -781,6 +876,7 @@ const threadHandlers: ThreadHandlers = {
 			progress: '',
 		}
 		tasks.set(task.id, task)
+		foreground?.delegatedJobs.add(task.id)
 		sendToTask({ task, text: brief })
 		log({ msg: `task ${task.id} "${task.name}" started: ${brief.slice(0, 160)}` })
 		return `Started task "${task.name}". Its result will reach the user when it's done; reply in one short sentence.`
@@ -788,6 +884,7 @@ const threadHandlers: ThreadHandlers = {
 	async message({ name, text }) {
 		const task = findTask({ name })
 		if (task == null) return `No task named "${name}". ${await threadHandlers.list()}`
+		foreground?.delegatedJobs.add(task.id)
 		sendToTask({ task, text })
 		log({ msg: `task ${task.id} "${task.name}" messaged: ${text.slice(0, 160)}` })
 		return `Sent to "${task.name}"${task.sessionId == null ? '' : ', which is working on it again'}.`
@@ -828,7 +925,10 @@ export function messageTask({ job, text }: { job: string; text: string }) {
 		return
 	}
 	sendToTask({ task, text })
-	task.thread.notes.push(`[The user sent task "${task.name}" a message from the Threads window: "${text}"]`)
+	addNote({
+		thread: task.thread,
+		text: `[The user sent task "${task.name}" a message from the Threads window: "${text}"]`,
+	})
 	log({ msg: `task ${task.id} "${task.name}" messaged from Threads: ${text.slice(0, 160)}` })
 }
 
@@ -856,7 +956,7 @@ export function stopTasks({ jobs }: { jobs?: string[] }) {
 	emit({ type: 'tasksStopped' })
 }
 
-export function stopTask({ job }: { job: string }) {
+function stopTask({ job }: { job: string }) {
 	const task = tasks.get(job)
 	if (task == null || task.conversation == null) return
 	task.conversation.close()
@@ -882,7 +982,8 @@ export async function resumeSession() {
 			saveSession({ id: '' })
 		} else {
 			activeThread = threadFor({ id })
-			startForeground().lastActivityAt = last?.getTime() ?? Date.now()
+			activeThread.lastActivityAt = last?.getTime() ?? Date.now()
+			startForeground()
 			return
 		}
 	}
@@ -966,8 +1067,8 @@ export function ensureSession() {
 
 /** The one-day rule: a thread idle that long is left behind, and the next request starts a new one. */
 function leaveIdleConversation() {
-	if (foreground == null || foreground.isBusy) return
-	const idleMs = Date.now() - foreground.lastActivityAt
+	if (foreground?.isBusy) return
+	const idleMs = Date.now() - activeThread.lastActivityAt
 	if (activeThread.id == null || idleMs <= IDLE_CONVERSATION_MS) return
 	log({
 		msg: `session ${activeThread.id} idle for ${Math.round(idleMs / 3_600_000)}h, starting a new conversation`,
@@ -983,18 +1084,21 @@ export function say({ text, seq }: { text: string; seq: number }) {
 
 /** Makes a thread picked in the Threads window the conversation again, however old it is. */
 export function continueSession({ sessionId }: { sessionId: string }) {
-	if (activeThread.id === sessionId) return
+	const thread = threadFor({ id: sessionId })
+	thread.lastActivityAt = Date.now()
+	if (activeThread === thread) return
 	foreground?.close()
-	activeThread = threadFor({ id: sessionId })
+	activeThread = thread
 	saveSession({ id: sessionId })
 	startForeground()
 	log({ msg: `continuing session ${sessionId}` })
 }
 
 export function interruptSession() {
+	if (!foreground?.isBusy) return
 	const stopped = foreground
 	foreground = null
-	stopped?.interrupt()
+	stopped.interrupt()
 }
 
 export function closeSession() {

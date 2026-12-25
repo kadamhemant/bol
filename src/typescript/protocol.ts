@@ -1,12 +1,12 @@
 // JSON-lines protocol between the Swift app and this process.
 //
-// stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text} | {type:"stopTask", job}
+// stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text}
 //                    | {type:"stopTasks", jobs?}: stop selected jobs (default all), acknowledged with {type:"tasksStopped"}
 //                    | {type:"interrupt"} | {type:"reset"} | {type:"continue", sessionId}
 //                    | {type:"mcpSignIn", name}
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
-//                    | {type:"result", text, isError, seq, isInterrupted?, isDelegated?}
+//                    | {type:"result", text, isError, seq, isInterrupted?, isDelegated?, delegatedJobs?}
 //                    | {type:"progress", job, text}: a running task has something to tell the user
 //                    | {type:"screen", reason} | {type:"log", msg}
 //                    | {type:"idle", seq} | {type:"control", id, action, job, threadId, seq} | {type:"cancelControl", job?}
@@ -21,7 +21,7 @@
 // A missing/null job identifies the foreground. cancelControl retires all preceding controls for
 // that owner. A foreground result or control carries its request sequence to fence late events.
 // tool, text, result and screen carry `job` (the task id) when they come from a task.
-// `isDelegated`: the thread's turn only handed the request to a task, so its reply is an acknowledgement.
+// `isDelegated`: the reply acknowledges a handoff. delegatedJobs identifies the tasks it concerns.
 // `idle` means the thread has nothing left to do (queued requests included); `seq` is the
 // sequence number of the latest `say` it had received.
 
@@ -31,7 +31,6 @@ export const Command = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('say'), text: z.string(), seq: z.number().optional() }),
 	z.object({ type: z.literal('messageTask'), job: z.string(), text: z.string().min(1) }),
 	z.object({ type: z.literal('stopTasks'), jobs: z.array(z.string()).optional() }),
-	z.object({ type: z.literal('stopTask'), job: z.string() }),
 	z.object({ type: z.literal('interrupt') }),
 	z.object({ type: z.literal('reset') }),
 	z.object({ type: z.literal('continue'), sessionId: z.string().regex(/^[0-9a-f-]{36}$/) }),
