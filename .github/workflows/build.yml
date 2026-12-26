@@ -1,4 +1,5 @@
 # Tests Bol and builds the app on a Mac. The app is signed ad-hoc, not a release: release.sh makes those.
+# The brain's checks also run on Linux, so they give a result even when GitHub has no Mac free.
 name: Build
 
 on:
@@ -18,6 +19,19 @@ env:
     BUN_VERSION: 1.4.5
 
 jobs:
+    brain:
+        runs-on: ubuntu-latest
+        timeout-minutes: 10
+        steps:
+            - uses: actions/checkout@v5
+              with:
+                  persist-credentials: false
+            - run: npm install --global "bun@$BUN_VERSION"
+            - run: bun install --frozen-lockfile
+            - run: bun check src/typescript/index.ts
+            - run: bun fmt --check .
+            - run: bun test tests/typescript
+
     test:
         runs-on: macos-latest
         timeout-minutes: 30
