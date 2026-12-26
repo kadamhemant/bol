@@ -1,4 +1,5 @@
 import { expect, test } from 'bun:test'
+import { realpathSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { Approvals, check, checkServiceTool, checkShell, isYes, makeGuard } from '../../src/typescript/guard'
 
@@ -87,7 +88,8 @@ test('ordinary commands, and text that only mentions deleting, run without askin
 test('only what is surely in a temporary folder may be removed', () => {
 	for (const script of [
 		'rm -rf /tmp/work',
-		'rm /private/tmp/a/b.txt',
+		// Where /tmp really is: /private/tmp on a Mac.
+		`rm ${realpathSync('/tmp')}/a/b.txt`,
 		`rm -rf ${tmpdir()}/x`,
 		'rm -rf "$TMPDIR/x"',
 		'D=$(mktemp -d); touch $D/a; rm -rf "$D"',
