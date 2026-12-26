@@ -589,6 +589,15 @@ for (const ending of ['stop', 'connection failure', 'switch']) {
 
 const notification = { origin: { kind: 'task-notification' } }
 
+type Input = Awaited<ReturnType<FakeQuery['read']>>
+/** The same words under a new id: Claude Code never answers a message whose id the resumed session already has. */
+function expectResent({ again, original }: { again: Input; original: Input }) {
+	expect(again.text).toEqual(original.text)
+	expect(again.uuid).toBeString()
+	expect(again.uuid).not.toBe(original.uuid!)
+	return again.uuid
+}
+
 test('a login refresh with only a held task reply still gives the replacement process input', async () => {
 	const q = await fresh()
 	await q.call('start_task', { name: 'solo', brief: 'build' })
@@ -600,7 +609,7 @@ test('a login refresh with only a held task reply still gives the replacement pr
 	await task.background(0)
 	await task.result('Failed to authenticate', { ...notification, is_error: true })
 	const retry = await nextQuery()
-	expect(await retry.read()).toEqual(request)
+	expectResent({ again: await retry.read(), original: request })
 	await retry.result('Build passed')
 	expect(retry.isClosed).toBeTrue()
 	expect(events.filter((e) => e.type === 'result').map((e) => e.text)).toEqual(['Build passed'])
@@ -623,10 +632,9 @@ test('login refresh replays held and folded task inputs once, before the waiting
 	await task.result('Failed to authenticate', { ...notification, is_error: true })
 	const retry = await nextQuery()
 	expect(retry.options.resume).toBe('compile-session')
-	expect(await retry.read()).toEqual(first)
-	expect(await retry.read()).toEqual(second)
-	expect(await retry.read()).toEqual(third)
-	await retry.result('passed', { user_message_uuids: [first.uuid, second.uuid, third.uuid] })
+	const uuids: unknown[] = []
+	for (const original of [first, second, third]) uuids.push(expectResent({ again: await retry.read(), original }))
+	await retry.result('passed', { user_message_uuids: uuids })
 	expect(retry.isClosed).toBeTrue()
 	expect(events.at(-1)).toMatchObject({ type: 'task', status: 'done' })
 	brain.say({ text: 'notes', seq: 1 })
@@ -869,7 +877,7 @@ test('a replaced query cancels its controls and retries a note once across an au
 	const retried = await nextQuery()
 	expect(await control).toContain('Stopped')
 	expect(q.interruptOptions).toEqual({ cancelQueued: true })
-	expect(await retried.read()).toEqual(request)
+	expectResent({ again: await retried.read(), original: request })
 	brain.interruptSession()
 	brain.say({ text: 'ask again', seq: 2 })
 	const resumed = await nextQuery()
@@ -1085,4 +1093,17 @@ test('the model claiming a yes is not one, and a new conversation forgets the qu
 	const next = await fresh()
 	brain.say({ text: 'yes', seq: 2 })
 	expect(await next.guard('mcp__x__post_update', { text: 'a' })).toContain('Held back')
+})
+
+test('a request resent after a login refresh is answered under its new id', async () => {
+	const q = await fresh()
+	await q.init('resent')
+	brain.say({ text: 'hello', seq: 1 })
+	const original = await q.read()
+	await q.result('Failed to authenticate', { is_error: true })
+	const retry = await nextQuery()
+	expect(retry.options.resume).toBe('resent')
+	const uuid = expectResent({ again: await retry.read(), original })
+	await retry.result('hi', { user_message_uuids: [uuid] })
+	expect(events.at(-1)).toEqual({ type: 'idle', seq: 1 })
 })

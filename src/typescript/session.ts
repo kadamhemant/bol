@@ -584,7 +584,11 @@ class Conversation {
 		this.answerParts = []
 		this.liveTaskCount = 0
 		this.sessionId = null
-		for (const request of this.pending) this.input.push({ text: request.input, uuid: request.uuid })
+		for (const request of this.pending) {
+			// Claude Code silently skips a message whose id is already in the session it resumes.
+			request.uuid = crypto.randomUUID()
+			this.input.push({ text: request.input, uuid: request.uuid })
+		}
 		await this.run({ origin })
 	}
 
