@@ -1,10 +1,13 @@
 // JSON-lines protocol between the Swift app and this process.
 //
-// stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text}
+// stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text, isByHand?}: `isByHand` false when it
+//                      wasn't the user's own key press, so it can't be their yes
 //                    | {type:"stopTasks", jobs?}: stop selected jobs (default all), acknowledged with {type:"tasksStopped"}
 //                    | {type:"interrupt"} | {type:"reset"} | {type:"continue", sessionId}
 //                    | {type:"mcpSignIn", name}
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
+//                    | {type:"answerApproval", id, isApproved, edits?, seq?}: Yes or No on a card; `edits` holds the
+//                      user's wording by field key, `seq` numbers it as a request when the conversation asked
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
 //                    | {type:"result", text, isError, seq, notificationSeq?, isInterrupted?, isDelegated?, delegatedJobs?}
 //                    | {type:"announcement", text, seq}: the thread is handing the request to a task; said at once
@@ -17,6 +20,10 @@
 //                    | {type:"skills", skills: [{name, description, argumentHint}]}: the skills Bol can use
 //                    | {type:"mcpSignIn", name, url, error}: a server's sign-in page was opened (or couldn't be)
 //                    | {type:"mcpSignInDone", name, status}: it connected, failed, or the sign-in timed out
+//                    | {type:"approval", id, job, name, title, reason, question, isDescribed, fields: [{key, label, value,
+//                      isEditable}]}: something waits for the user's yes; `job` and `name` are null for the conversation
+//                    | {type:"approvalDone", id}: it was answered, withdrawn, or waited too long
+// Every waiting approval is sent again after `ready`.
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
 // {type:"controlResult", id, text, isError, images} on stdin, `images` being JPEG paths to attach.
@@ -33,7 +40,12 @@ import { z } from 'zod'
 
 export const Command = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('say'), text: z.string(), seq: z.number().optional() }),
-	z.object({ type: z.literal('messageTask'), job: z.string(), text: z.string().min(1) }),
+	z.object({
+		type: z.literal('messageTask'),
+		job: z.string(),
+		text: z.string().min(1),
+		isByHand: z.boolean().optional(),
+	}),
 	z.object({ type: z.literal('stopTasks'), jobs: z.array(z.string()).optional() }),
 	z.object({ type: z.literal('interrupt') }),
 	z.object({ type: z.literal('reset') }),
@@ -41,6 +53,13 @@ export const Command = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('mcpStatus') }),
 	z.object({ type: z.literal('mcpSignIn'), name: z.string().min(1) }),
 	z.object({ type: z.literal('forgetThread'), sessionId: z.string().regex(/^[0-9a-f-]{36}$/) }),
+	z.object({
+		type: z.literal('answerApproval'),
+		id: z.string(),
+		isApproved: z.boolean(),
+		edits: z.record(z.string(), z.string()).optional(),
+		seq: z.number().optional(),
+	}),
 	z.object({
 		type: z.literal('controlResult'),
 		id: z.string(),

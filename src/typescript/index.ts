@@ -3,15 +3,19 @@
 
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
+import { cardsSaved } from './approval-card'
 import { BOL_PROMPT, CLAUDE_BINARY, DEFAULT_PROMPT_FILE, MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR } from './constants'
 import { resolveControl } from './control'
 import { watchCustomServers } from './mcp-config'
 import { Command, describeBadCommand, emit, log } from './protocol'
 import {
+	answerApproval,
 	closeSession,
 	continueSession,
 	forgetThread,
+	expireApprovals,
 	interruptSession,
+	loadApprovals,
 	loadTasks,
 	messageTask,
 	reloadCustomServers,
@@ -20,6 +24,7 @@ import {
 	resumeSession,
 	resumeTasks,
 	say,
+	sendApprovals,
 	signInToServer,
 	stopTasks,
 } from './session'
@@ -31,6 +36,7 @@ await writeFile(DEFAULT_PROMPT_FILE, BOL_PROMPT.trim() + '\n').catch(() => {})
 
 await loadTasks()
 await resumeSession()
+await loadApprovals()
 
 const rl = createInterface({ input: process.stdin })
 
@@ -47,7 +53,7 @@ rl.on('line', async (line) => {
 			say({ text: cmd.text, seq: cmd.seq ?? 0 })
 			break
 		case 'messageTask':
-			messageTask({ job: cmd.job, text: cmd.text })
+			messageTask({ job: cmd.job, text: cmd.text, isByHand: cmd.isByHand ?? true })
 			break
 		case 'stopTasks':
 			stopTasks({ jobs: cmd.jobs })
@@ -71,6 +77,9 @@ rl.on('line', async (line) => {
 		case 'forgetThread':
 			forgetThread({ sessionId: cmd.sessionId })
 			break
+		case 'answerApproval':
+			answerApproval({ id: cmd.id, isApproved: cmd.isApproved, edits: cmd.edits ?? {}, seq: cmd.seq ?? null })
+			break
 		case 'controlResult':
 			await resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
 			break
@@ -81,7 +90,7 @@ rl.on('line', async (line) => {
 
 async function quit() {
 	closeSession()
-	await taskStatesSaved() // the next Bol carries on from these
+	await Promise.all([taskStatesSaved(), cardsSaved()]) // the next Bol carries on from these
 	process.exit(0)
 }
 rl.on('close', quit)
@@ -90,4 +99,6 @@ process.on('SIGTERM', quit) // the app stops the brain this way; what it started
 log({ msg: `claude code: ${CLAUDE_BINARY}` })
 watchCustomServers({ onChange: () => void reloadCustomServers() })
 emit({ type: 'ready' })
+sendApprovals()
+setInterval(expireApprovals, 10 * 60_000)
 resumeTasks()

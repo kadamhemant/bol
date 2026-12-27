@@ -28,11 +28,13 @@ import {
 	WORKSPACE_DIR,
 } from './constants'
 import { makeCodexTool, THREAD_CODEX_PROMPT } from './codex'
-import { Approvals, makeGuard } from './guard'
+import { applyEdits, cardOf, loadCards, saveCards } from './approval-card'
+import { Approvals, makeGuard, type Waiting } from './guard'
 import { answerElicitation, signIn } from './mcp-sign-in'
 import {
 	loadTaskRecords,
 	loadTaskStates,
+	makeCardTool,
 	makeProgressTool,
 	makeStepsTool,
 	makeThreadTools,
@@ -122,7 +124,27 @@ function restoreNotes({ requests }: { requests: Request[] }) {
 type Request = { uuid: ReturnType<typeof crypto.randomUUID>; text: string; input: string; notes: Note[]; seq: number }
 
 /** What the user was asked about, and said yes to (see guard.ts). */
-const approvals = new Approvals()
+const approvals = new Approvals({
+	onWaiting: (waiting) => {
+		sendApproval({ waiting })
+		saveApprovals()
+	},
+	onSettled: ({ id }) => {
+		emit({ type: 'approvalDone', id })
+		saveApprovals()
+	},
+})
+
+function sendApproval({ waiting }: { waiting: Waiting }) {
+	const task = waiting.owner == null ? undefined : tasks.get(waiting.owner)
+	emit({ type: 'approval', job: waiting.owner, name: task?.name ?? null, ...cardOf({ waiting }) })
+}
+
+function saveApprovals() {
+	void saveCards({
+		cards: approvals.waiting.map((card) => ({ card, threadId: card.owner == null ? activeThread.id : null })),
+	})
+}
 
 /** Message kinds this SDK doesn't declare, each logged once. */
 const unknownMessageTypes = new Set<string>()
@@ -199,8 +221,23 @@ class Conversation {
 			}),
 			onScreen: ({ reason }) => this.emit({ type: 'screen', reason }),
 			// Only the thread starts tasks; a task does its own work, and says how it's going.
-			extraTools:
-				this.taskName == null
+			extraTools: [
+				makeCardTool({
+					onCard: ({ title, details }) => {
+						signal.throwIfAborted()
+						approvals.wait({
+							card: {
+								id: crypto.randomUUID(),
+								owner: this.job,
+								question: title,
+								at: Date.now(),
+								held: null,
+								described: { title, details },
+							},
+						})
+					},
+				}),
+				...(this.taskName == null
 					? makeThreadTools({ handlers: threadHandlers, signal })
 					: [
 							makeProgressTool({
@@ -215,7 +252,8 @@ class Conversation {
 								},
 							}),
 							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal })] : []),
-						],
+						]),
+			],
 		})
 	}
 
@@ -239,6 +277,7 @@ class Conversation {
 	interrupt() {
 		// Stop accepting events now. A later say resumes on a new query while this process exits.
 		this.close()
+		approvals.abandon({ owner: this.job })
 		emit({ type: 'result', seq: this.seq, text: '', isError: true, isInterrupted: true })
 	}
 
@@ -792,7 +831,8 @@ class Conversation {
 		const seq = answered.at(-1)?.seq ?? this.seq
 		this.lastResult = { isError, seq, possiblyFolded }
 		this.announced.clear()
-		if (!isError) approvals.said({ owner: this.job, text })
+		if (isError) approvals.abandon({ owner: this.job })
+		else approvals.said({ owner: this.job, text })
 		const isDelegated = this.delegatedJobs.size > 0
 		const delegatedJobs = [...this.delegatedJobs].filter((id) => tasks.get(id)?.status !== 'stopped')
 		this.delegatedJobs.clear()
@@ -995,6 +1035,7 @@ function bindThread({ id }: { id: string }) {
 			void saveTask({ task })
 		}
 		saveStates()
+		saveApprovals()
 	}
 	saveSession({ id })
 }
@@ -1145,19 +1186,123 @@ export async function signInToServer({ name }: { name: string }) {
 }
 
 /** Messages a task from the Threads window. */
-export function messageTask({ job, text }: { job: string; text: string }) {
+export function messageTask({
+	job,
+	text,
+	isByHand = true,
+}: {
+	job: string
+	text: string
+	/** The user pressed the key themselves; Bol can type in its own window too, which is nobody's yes. */
+	isByHand?: boolean
+}) {
 	const task = tasks.get(job)
 	if (task == null) {
 		log({ msg: `message for unknown task ${job}` })
 		return
 	}
-	approvals.heard({ text, owner: job })
+	if (isByHand) approvals.heard({ text, owner: job })
 	sendToTask({ task, text })
 	addNote({
 		thread: task.thread,
 		text: `[The user sent task "${task.name}" a message from the Threads window: "${text}"]`,
 	})
 	log({ msg: `task ${task.id} messaged from Threads` })
+}
+
+/** The cards that were waiting when Bol stopped, for tasks and the conversation that are still there. */
+export async function loadApprovals() {
+	const saved = await loadCards()
+	const cards = saved.filter(({ card, threadId }) =>
+		card.owner == null ? threadId != null && threadId === activeThread.id : tasks.has(card.owner),
+	)
+	approvals.restore({ cards: cards.map(({ card }) => card) })
+	if (cards.length > 0) log({ msg: `${cards.length} question(s) still waiting for an answer` })
+}
+
+/** Every waiting card, for an app that has just started this brain. */
+export function sendApprovals() {
+	for (const waiting of approvals.waiting) sendApproval({ waiting })
+}
+
+export function expireApprovals() {
+	approvals.expire()
+}
+
+/** The user pressed Yes or No on a card. Whoever asked is told, and after a yes makes the call again. */
+export function answerApproval({
+	id,
+	isApproved,
+	edits,
+	seq,
+}: {
+	id: string
+	isApproved: boolean
+	edits: Record<string, string>
+	/** This answer's request number, when the conversation asked. */
+	seq: number | null
+}) {
+	// Nothing will follow this request: the app must not wait for it.
+	const settleRequest = () => {
+		if (seq != null) emit({ type: 'result', seq, text: '', isError: true, isInterrupted: true })
+	}
+	approvals.expire()
+	const waiting = approvals.waiting.find((card) => card.id === id)
+	if (waiting == null) {
+		emit({ type: 'approvalDone', id })
+		settleRequest()
+		log({ msg: 'an answer to a card that is no longer waiting' })
+		return
+	}
+	const edited = isApproved ? applyEdits({ waiting, edits }) : null
+	if (edited === 'rejected') {
+		log({ msg: 'guard: refused a change to something other than wording' })
+		settleRequest()
+		sendApproval({ waiting })
+		return
+	}
+	approvals.answer({ id, isApproved, edited })
+	log({ msg: `card answered: ${isApproved ? 'yes' : 'no'}${waiting.owner == null ? '' : ` job=${waiting.owner}`}` })
+	const text = answerText({ waiting, isApproved, edited })
+	const task = waiting.owner == null ? null : tasks.get(waiting.owner)
+	if (task === undefined) return // deleted, and its cards with it
+	if (task != null) {
+		sendToTask({ task, text })
+		addNote({
+			thread: task.thread,
+			text: `[The user pressed ${isApproved ? 'Yes' : 'No'} on a card from task "${task.name}" ("${cardOf({ waiting }).title}"); the task was told.]`,
+		})
+		return
+	}
+	ensureSession()
+	foreground!.say({ text, context: activeThread.notes.splice(0), seq: seq ?? 0 })
+}
+
+/** What whoever asked is told. Bol writes it, so it must not read as the user's own words. */
+function answerText({
+	waiting,
+	isApproved,
+	edited,
+}: {
+	waiting: Waiting
+	isApproved: boolean
+	edited: Record<string, unknown> | null
+}): string {
+	const { title } = cardOf({ waiting })
+	if (!isApproved)
+		return `[From Bol: the user pressed No on the card "${title}". Don't do it, or anything like it another way. Carry on with whatever else is left, then say in a few words how things stand.]`
+	if (waiting.held == null)
+		return `[From Bol: the user pressed Yes on the card "${title}". Do exactly what it said, once, then say it's done.]`
+	const call = `[From Bol: the user pressed Yes on the card "${title}". Make exactly the same ${waiting.held.name} call again now, once, with the same input as before, then say it's done.`
+	if (edited == null) return call + ']'
+	const { input } = waiting.held
+	const changes = Object.keys(edited).filter((key) => edited[key] !== input[key])
+	return (
+		call +
+		` They changed the wording (${changes.join(', ')}): still send your original input, and Bol puts theirs in. What goes out: ` +
+		JSON.stringify(Object.fromEntries(changes.map((key) => [key, edited[key]]))) +
+		']'
+	)
 }
 
 /**
@@ -1169,6 +1314,7 @@ export function forgetThread({ sessionId }: { sessionId: string }) {
 	for (const task of tasks.values()) {
 		if (task.thread.id !== sessionId) continue
 		stopTask({ job: task.id })
+		approvals.forget({ owner: task.id }) // a finished one's question too
 		tasks.delete(task.id)
 	}
 	saveStates()

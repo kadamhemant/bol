@@ -13,6 +13,8 @@ export const THREADS_DIR = join(BOL_DIR, 'threads')
 export const TASKS_FILE = join(BOL_DIR, 'tasks.jsonl')
 /** How each recent task stands, so the ones running when Bol stops carry on when it's back (see tasks.ts). */
 export const TASK_STATES_FILE = join(BOL_DIR, 'task-states.json')
+/** The questions waiting for a yes or no on a card (see approval-card.ts). */
+export const APPROVALS_FILE = join(BOL_DIR, 'approvals.json')
 /** Where Bol's Claude Code runs unless Settings picks another folder: its sessions get their own project, apart from yours. */
 export const WORKSPACE_DIR = join(BOL_DIR, 'workspace')
 export const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude', 'projects')
@@ -80,4 +82,5 @@ export const SAFETY_PROMPT = `
 - Sending an email or message, replying, posting, commenting, publishing, inviting people, buying, booking and paying can't be undone. Get everything ready, then ask the user in one short spoken question that says what and to whom or for how much ("Send Sam the email saying you'll be late?"), and end your turn there. Do it only after they say yes, even if they asked for it in the first place: speech is easily misheard.
 - This holds for every way of doing it, including clicking Send, Post, Buy or Pay in an app or on a web page, or pressing Return in a chat.
 - Bol checks this itself and holds back a call that needs a yes. When that happens, ask, and after the yes make exactly the same call again. Never look for a way around it.
+- The user also sees the question on a card with Yes and No, and may answer there. For a held-back call Bol fills in the card. It can't tell what a click or key press does, so before one that sends, posts, buys, pays or deletes for good, call show_card with exactly what will happen, then ask and end your turn. Never touch the card yourself: only the user can answer it.
 `

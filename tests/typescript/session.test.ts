@@ -1,10 +1,12 @@
 import { afterEach, expect, jest, mock, setSystemTime, test } from 'bun:test'
 import { tool, type HookCallbackMatcher, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
+import { readFile, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TaskRecord, TaskState } from '../../src/typescript/tasks'
 
 // Drive the actual session loop and MCP handlers without a Claude process or the user's files.
+const APPROVALS_FILE = join(tmpdir(), `bol-approvals-${process.pid}.json`)
 const events: Record<string, unknown>[] = []
 const logs: string[] = []
 const records: TaskRecord[] = []
@@ -89,13 +91,15 @@ class FakeQuery {
 
 	/** Runs the PreToolUse hook on a call: the reason it's held back, or null when it may run. */
 	async guard(name: string, input: object) {
+		return (await this.hook(name, input))?.permissionDecisionReason ?? null
+	}
+
+	async hook(name: string, input: object) {
 		const event = { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, cwd: '/Users/x' } as never
 		const signal = new AbortController().signal
 		const output = await this.options.hooks.PreToolUse[0]!.hooks[0]!(event, undefined, { signal })
-		return (
-			(output as { hookSpecificOutput?: { permissionDecisionReason: string } }).hookSpecificOutput
-				?.permissionDecisionReason ?? null
-		)
+		return (output as { hookSpecificOutput?: { permissionDecisionReason?: string; updatedInput?: object } })
+			.hookSpecificOutput
 	}
 
 	async read() {
@@ -156,6 +160,7 @@ mock.module('../../src/typescript/constants', () => ({
 	WORKSPACE_DIR: '/nonexistent/workspace',
 	TASKS_FILE: '/nonexistent/tasks.jsonl',
 	TASK_STATES_FILE: '/nonexistent/task-states.json',
+	APPROVALS_FILE,
 	THREADS_DIR: '/nonexistent/threads',
 	CLAUDE_PROJECTS_DIR: '/nonexistent/projects',
 	THREADS_FILE: '',
@@ -177,6 +182,7 @@ mock.module('../../src/typescript/tasks', () => ({
 	loadTaskStates: async () => states,
 }))
 const brain = await import('../../src/typescript/session')
+const { applyEdits, cardOf, cardsSaved } = await import('../../src/typescript/approval-card')
 
 async function nextQuery() {
 	while (queries.length === 0) await Bun.sleep(1)
@@ -1085,6 +1091,22 @@ test("a task's held-back call goes through once the user says yes to its questio
 	expect(logs.join('\n')).not.toContain('late')
 })
 
+test("a yes typed into a task counts only when it was the user's own key press", async () => {
+	const q = await fresh()
+	await q.init('typing')
+	await q.call('start_task', { name: 'emailing', brief: 'email Sam' })
+	const task = await nextQuery()
+	await task.init('emailing-session')
+	const send = ['mcp__gmail__send_message', { to: 'sam', body: 'late' }] as const
+	expect(await task.guard(...send)).toContain('Held back')
+	await task.result("Send Sam the email saying you'll be late?")
+	const job = records[0]!.taskId
+	brain.messageTask({ job, text: 'yes', isByHand: false })
+	expect(await task.guard(...send)).toContain('Held back')
+	brain.messageTask({ job, text: 'yes' })
+	expect(await task.guard(...send)).toBeNull()
+})
+
 test('the model claiming a yes is not one, and a new conversation forgets the question', async () => {
 	const q = await fresh()
 	await q.init('claims')
@@ -1151,4 +1173,188 @@ test('a task carries its steps across a restart, and a state saved without any s
 	expect(events.find((e) => e.type === 'task')).toMatchObject({ steps: ['One', 'Two'], stepsDone: 1 })
 	const { steps: _, stepsDone: __, ...old } = taskState({})
 	expect(tasks.TaskStateSchema.parse(old)).toMatchObject({ steps: [], stepsDone: 0 })
+})
+
+const SEND = 'mcp__claude_ai_Gmail__send_message'
+
+/** A task that tried `input` and ended its turn asking about it: its id, and the card it got. */
+async function asksToSend({ q, name, input }: { q: FakeQuery; name: string; input: object }) {
+	await q.call('start_task', { name, brief: name })
+	const task = await nextQuery()
+	await task.init(`${name}-session`)
+	expect(await task.guard(SEND, input)).toContain('Held back')
+	expect(cards()).not.toContainEqual(expect.objectContaining({ name })) // not before it asks
+	await task.result('Send it?')
+	return cards().find((card) => card.name === name)!
+}
+
+type SentCard = Record<string, unknown> & { id: string; job: string; fields: { key: string; isEditable: boolean }[] }
+const cards = () => events.filter((event) => event.type === 'approval') as SentCard[]
+const settled = () => events.filter((event) => event.type === 'approvalDone').map((event) => event.id)
+const answer = (args: { id: string; isApproved?: boolean; edits?: Record<string, string>; seq?: number | null }) =>
+	brain.answerApproval({ isApproved: true, edits: {}, seq: null, ...args })
+
+test.each([
+	['first', 'second'],
+	['second', 'first'],
+])('two tasks asking at once are each answered by their own card, %s then %s', async (...order) => {
+	const q = await fresh()
+	await q.init(`cards-${order[0]}`)
+	const inputs = { first: { to: 'sam', body: 'one' }, second: { to: 'ann', body: 'two' } }
+	const names = { first: `first ${order[0]}`, second: `second ${order[0]}` }
+	const asked = {
+		first: await asksToSend({ q, name: names.first, input: inputs.first }),
+		second: await asksToSend({ q, name: names.second, input: inputs.second }),
+	}
+	for (const which of order as ('first' | 'second')[]) {
+		const other = which === 'first' ? 'second' : 'first'
+		answer({ id: asked[which].id })
+		expect(settled()).toContain(asked[which].id)
+		const again = await nextQuery()
+		expect(again.options.resume).toBe(`${names[which]}-session`)
+		expect((await again.read()).text).toContain('pressed Yes')
+		expect(await again.guard(SEND, inputs[other])).toContain('Held back')
+		// The same call, even with its fields in another order. Once.
+		expect(await again.guard(SEND, Object.fromEntries(Object.entries(inputs[which]).reverse()))).toBeNull()
+		expect(await again.guard(SEND, inputs[which])).toContain('Held back')
+	}
+})
+
+test('an edited email goes out as edited, and only its wording can be', async () => {
+	const q = await fresh()
+	await q.init('edits')
+	const input = { to: 'sam@example.com', subject: 'Late', body: 'Runing late', replyAll: false }
+	const card = await asksToSend({ q, name: 'edited', input })
+	expect(card).toMatchObject({ title: 'Gmail: send message', question: 'Send it?', isDescribed: false })
+	expect(card.fields.map(({ key, isEditable }) => [key, isEditable])).toEqual([
+		['to', false],
+		['subject', true],
+		['body', true],
+		['replyAll', false],
+	])
+
+	// Who it goes to can't be changed, not even along with the wording: nothing is approved, and it still waits.
+	events.length = 0
+	answer({ id: card.id, edits: { body: 'Hi', to: 'eve@example.com' } })
+	expect(settled()).toEqual([])
+	expect(cards().map(({ id }) => id)).toEqual([card.id])
+	expect(queries).toHaveLength(0)
+
+	answer({ id: card.id, edits: { body: 'Running late', subject: 'Late' } })
+	const again = await nextQuery()
+	expect((await again.read()).text).toContain('Running late')
+	expect(await again.guard(SEND, { ...input, body: 'Running late' })).toContain('Held back')
+	expect((await again.hook(SEND, input))?.updatedInput).toEqual({ ...input, body: 'Running late' })
+	expect(await again.guard(SEND, input)).toContain('Held back')
+	expect(logs.join('\n')).not.toMatch(/Run+ing late|example\.com/)
+})
+
+test('No sends nothing and says so to whoever asked; the conversation is told under a request number', async () => {
+	const q = await fresh()
+	await q.init('no')
+	brain.say({ text: 'post it', seq: 1 })
+	await q.read()
+	const post = ['mcp__x__post_update', { text: 'a' }] as const
+	expect(await q.guard(...post)).toContain('Held back')
+	await q.result('Post it?')
+	const [card] = cards()
+	expect(card).toMatchObject({ job: null, name: null })
+	answer({ id: card!.id, isApproved: false, seq: 2 })
+	expect((await q.read()).text).toContain('pressed No')
+	expect(await q.guard(...post)).toContain('Held back')
+	await q.result('Okay, I left it.')
+	expect(events.findLast((event) => event.type === 'result')).toMatchObject({ seq: 2, text: 'Okay, I left it.' })
+
+	// Pressed again, or too late: the app isn't left waiting for an answer to it.
+	answer({ id: card!.id, seq: 3 })
+	expect(events.at(-1)).toMatchObject({ type: 'result', seq: 3, isInterrupted: true })
+	expect(await q.guard(...post)).toContain('Held back')
+})
+
+test('waiting cards come back after a restart, never a yes, and only for what still exists', async () => {
+	const q = await fresh()
+	await q.init('restarts')
+	const input = { to: 'sam', body: 'late' }
+	const card = await asksToSend({ q, name: 'restarted', input })
+	const yes = await asksToSend({ q, name: 'answered', input: { to: 'ann', body: 'yes' } })
+	answer({ id: yes.id })
+	await nextQuery()
+	await cardsSaved()
+	const saved = JSON.parse(await readFile(APPROVALS_FILE, 'utf8'))
+	expect((await stat(APPROVALS_FILE)).mode & 0o777).toBe(0o600)
+	expect(saved.map(({ id }: { id: string }) => id)).toEqual([card.id])
+
+	// As the next Bol finds it, beside cards of a deleted task and another conversation, and one too old.
+	brain.forgetThread({ sessionId: 'gone' })
+	const others = [
+		{ ...saved[0], id: 'deleted', owner: 'tgone' },
+		{ ...saved[0], id: 'elsewhere', owner: null, threadId: 'another' },
+		{ ...saved[0], id: 'old', at: Date.now() - 25 * 3_600_000 },
+		{ ...saved[0], id: 'here', owner: null, threadId: 'restarts' },
+	]
+	await writeFile(APPROVALS_FILE, JSON.stringify([...saved, ...others]))
+	events.length = 0
+	await brain.loadApprovals()
+	brain.sendApprovals()
+	expect(cards().map(({ id }) => id)).toEqual([card.id, 'here'])
+	expect(cards()[0]).toEqual(card)
+	answer({ id: card.id })
+	expect(await (await nextQuery()).guard(SEND, input)).toBeNull()
+})
+
+test('a card is taken down after a day, and with its thread even when its task had finished', async () => {
+	const q = await fresh()
+	await q.init('expires')
+	const old = await asksToSend({ q, name: 'old card', input: { to: 'sam', body: 'a' } })
+	setSystemTime(Date.now() + 23 * 3_600_000)
+	const recent = await asksToSend({ q, name: 'recent card', input: { to: 'ann', body: 'b' } })
+	setSystemTime(Date.now() + 2 * 3_600_000)
+	brain.expireApprovals()
+	expect(settled()).toContain(old.id)
+	expect(settled()).not.toContain(recent.id)
+	brain.forgetThread({ sessionId: 'expires' })
+	expect(settled()).toContain(recent.id)
+	queries.length = 0
+})
+
+test('a card the model describes lets no held-back call through by itself', async () => {
+	const q = await fresh()
+	await q.init('described')
+	brain.say({ text: 'comment on it', seq: 1 })
+	await q.read()
+	const details = [{ label: 'Comment', value: 'Nice \u202ework' }]
+	expect(await q.call('show_card', { title: 'Post this comment', details })).toContain('question')
+	const [card] = cards()
+	expect(card).toMatchObject({ title: 'Post this comment', isDescribed: true })
+	expect(card!.fields).toEqual([
+		{ key: '0', label: 'Comment', value: 'Nice [U+202E]work', isEditable: false },
+	] as never)
+	await q.result('Post it?')
+	answer({ id: card!.id, seq: 2 })
+	expect((await q.read()).text).toContain('pressed Yes')
+	expect(await q.guard('mcp__x__post_comment', { text: 'Something else' })).toContain('Held back')
+})
+
+test('every field is on the card, and text a call holds twice is not half editable', () => {
+	const waiting = (input: Record<string, unknown>, concern: 'send' | 'delete' = 'send', name = SEND) => {
+		const held = { id: 'a', call: '', name, input, concern }
+		return { id: 'a', owner: null, question: 'Send?', at: 0, held, described: null }
+	}
+	const fields = (...args: Parameters<typeof waiting>) =>
+		cardOf({ waiting: waiting(...args) }).fields.map(({ label, value, isEditable }) => [label, value, isEditable])
+	expect(fields({ body: 'b', htmlBody: '<p>b</p>', subject: 's', cc: ['x', 'y'], odd: { a: 1 }, to: 'z' })).toEqual([
+		['To', 'z', false],
+		['Cc', 'x, y', false],
+		['Subject', 's', true],
+		['Body', 'b', false],
+		['Html body', '<p>b</p>', false],
+		['Odd', '{\n  "a": 1\n}', false],
+	])
+	expect(fields({ text: 'a' }, 'delete')).toEqual([['Text', 'a', false]])
+	const command = waiting({ command: 'npm publish', text: 'a' }, 'send', 'Bash')
+	expect(cardOf({ waiting: command })).toMatchObject({ title: 'Run a command' })
+	expect(applyEdits({ waiting: command, edits: { command: 'ls' } })).toBe('rejected')
+	expect(applyEdits({ waiting: command, edits: { text: 'b' } })).toBe('rejected')
+	expect(applyEdits({ waiting: waiting({ body: 'a' }), edits: { subject: 'new' } })).toBe('rejected')
+	expect(applyEdits({ waiting: waiting({ body: 'a' }), edits: { body: 'a' } })).toBeNull()
 })

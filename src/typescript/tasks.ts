@@ -205,6 +205,33 @@ export function makeProgressTool({ onProgress }: { onProgress: (args: { text: st
 	)
 }
 
+/** For the thread and tasks: a card the model fills in, for what the guard can't recognize (a click on Send). */
+export function makeCardTool({
+	onCard,
+}: {
+	onCard: (args: { title: string; details: { label: string; value: string }[] }) => void
+}) {
+	return tool(
+		'show_card',
+		"Show the user a card with Yes and No before a click or key press that sends, posts, buys, pays or deletes for good. Bol can't see what a click does, so you describe it, and the card says so. " +
+			'Not for a tool or command Bol holds back: just make that call, and its card is made for you.',
+		{
+			title: z.string().trim().min(1).max(120).describe('What will happen, e.g. "Post this comment on LinkedIn"'),
+			details: z
+				.array(z.object({ label: z.string().trim().min(1).max(40), value: z.string().min(1) }))
+				.min(1)
+				.max(12)
+				.describe('Everything that matters, word for word: who gets it, the full text, the price'),
+		},
+		async ({ title, details }) => {
+			onCard({ title, details })
+			return asText(
+				"It's on their screen. End your turn now with one short spoken question about it. Their answer comes back to you; do it only after a yes.",
+			)
+		},
+	)
+}
+
 const MAX_STEPS = 12
 
 /** A task's own tool: its plan, which the app shows as a progress bar and a checklist. */

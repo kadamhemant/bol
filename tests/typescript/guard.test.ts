@@ -292,3 +292,58 @@ test('a yes to a question asked before trying covers one call of that kind', asy
 	ask('Permanently delete the old report?', 'no')
 	expect(await run('rm report')).toBeFalse()
 })
+
+test('cards follow what is still being asked', async () => {
+	const shown: string[] = []
+	const settled: string[] = []
+	const approvals = new Approvals({
+		onWaiting: ({ id }) => shown.push(id),
+		onSettled: ({ id }) => settled.push(id),
+	})
+	const run = async ({ name = 'mcp__x__send_message', input }: { name?: string; input: object }) => {
+		const hook = makeGuard({ owner: null, approvals }).hooks[0]!
+		const event = { hook_event_name: 'PreToolUse', tool_name: name, tool_input: input, cwd } as never
+		return Object.keys((await hook(event, undefined, { signal: new AbortController().signal })) as object).length
+	}
+	const say = (text: string) => approvals.said({ owner: null, text })
+	const draft = { to: 'sam', body: 'a' }
+
+	// It used the Trash instead of asking, so there's nothing to answer, then or at its next question.
+	await run({ name: 'Bash', input: { command: 'rm a' } })
+	say('It is in the Trash.')
+	say('Want to see it?')
+	expect(shown).toHaveLength(0)
+
+	// A turn that was stopped never got to ask.
+	await run({ input: draft })
+	approvals.abandon({ owner: null })
+	say('Is blue fine?')
+	expect(shown).toHaveLength(0)
+
+	// A send gets a card even without a question, but a yes to something else doesn't send it.
+	await run({ input: draft })
+	say('It is ready on the card.')
+	expect(shown).toHaveLength(1)
+	say('Want the weather too?')
+	approvals.heard({ text: 'Yes.' })
+	expect(await run({ input: draft })).toBe(1)
+
+	// A corrected draft replaces the first one's card; a yes covers only the corrected one.
+	await run({ input: { ...draft, body: 'b' } })
+	say('Send Sam the new one?')
+	expect(approvals.waiting.map(({ held }) => held?.input.body)).toEqual(['b'])
+	expect(settled).toHaveLength(shown.length - 1)
+	approvals.heard({ text: 'hmm, let me think' })
+	expect(approvals.waiting).toHaveLength(1)
+	say('Send Sam the new one?')
+	approvals.heard({ text: 'No, leave it.' })
+	expect(approvals.waiting).toHaveLength(0)
+	expect(await run({ input: { ...draft, body: 'b' } })).toBe(1)
+	say('Send Sam the new one?')
+	approvals.heard({ text: 'What does it say?' })
+	say('It says b. Send it to Sam?')
+	approvals.heard({ text: 'Yes.' })
+	expect(approvals.waiting).toHaveLength(0)
+	expect(await run({ input: draft })).toBe(1)
+	expect(await run({ input: { ...draft, body: 'b' } })).toBe(0)
+})

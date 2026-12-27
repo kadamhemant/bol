@@ -380,26 +380,174 @@ const ASKS_ABOUT: Record<Concern, RegExp> = {
 	send: /\b(?:send|repl|post|publish|comment|e-?mail|messag|text|forward|invit|shar|submit|buy|purchas|order|book|pay|transfer|refund|subscri|open (?:the|a|this) (?:pull request|issue)|creat)/i,
 }
 
-/** Which held-back calls the user has been asked about, and said yes to. An owner is a task's id, or null for the thread. */
+/** A tool call that was held back, exactly as it was tried. */
+export type HeldCall = {
+	id: string
+	/** See `callKey`. */
+	call: string
+	name: string
+	input: Record<string, unknown>
+	concern: Concern
+}
+
+/** Something waiting for the user's yes or no on a card (see approval-card.ts). */
+export type Waiting = {
+	id: string
+	owner: string | null
+	/** What the user was told or asked about it. */
+	question: string
+	at: number
+	/** The call as it was tried, or null when the model described what it wants to do itself. */
+	held: HeldCall | null
+	/** What it described then. */
+	described: { title: string; details: { label: string; value: string }[] } | null
+}
+
+/**
+ * What makes a second try the same call. Not a Bash call's description, which the model may word differently the
+ * second time, nor the order it writes the fields in.
+ */
+export function callKey({ name, input }: { name: string; input: unknown }): string {
+	const command = (input as { command?: unknown } | null)?.command
+	if (typeof command === 'string') return JSON.stringify([name, command.trim()])
+	return JSON.stringify([name, input], (_, value) =>
+		typeof value === 'object' && value != null && !Array.isArray(value)
+			? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : 1)))
+			: value,
+	)
+}
+
+/** How long a card waits for its answer. */
+export const CARD_MS = 24 * 60 * 60_000
+
+/** "No", said to a question: the cards about it are answered too. Anything unclear leaves them waiting. */
+const SAYS_NO = /^(?:no|nope|nah|don't|dont|do not|cancel|never mind|nevermind|forget it|stop)\b/i
+
+/**
+ * Which held-back calls the user has been asked about, and said yes to, out loud or on a card. An owner is a
+ * task's id, or null for the thread.
+ */
 export class Approvals {
-	private held = new Map<string | null, Set<string>>()
-	private approved = new Map<string | null, Map<string, number>>()
+	private held = new Map<string | null, Map<string, HeldCall>>()
+	/** What was said yes to: until when, and the input to use instead if the user edited it. */
+	private approved = new Map<string | null, Map<string, { until: number; input: Record<string, unknown> | null }>>()
 	/** A yes to a question asked before trying: good for one call of a kind the question was about. */
 	private open = new Map<string | null, { question: string; until: number }>()
 	/** The last question the user heard that a yes could let something through for. */
 	private asked: { owner: string | null; question: string; at: number } | null = null
+	private cards = new Map<string, Waiting>()
+	private onWaiting: (card: Waiting) => void
+	private onSettled: (args: { id: string }) => void
 
-	hold({ owner, call }: { owner: string | null; call: string }) {
-		const calls = this.held.get(owner) ?? new Set()
-		this.held.set(owner, calls.add(call))
+	constructor({
+		onWaiting = () => {},
+		onSettled = () => {},
+	}: { onWaiting?: (card: Waiting) => void; onSettled?: (args: { id: string }) => void } = {}) {
+		this.onWaiting = onWaiting
+		this.onSettled = onSettled
 	}
 
-	/** A conversation's answer went to the user. Only a question can be answered with a yes. */
+	/** Everything waiting for an answer, oldest first. */
+	get waiting(): Waiting[] {
+		return [...this.cards.values()]
+	}
+
+	/** Puts back the cards that were waiting when Bol last stopped. */
+	restore({ cards }: { cards: Waiting[] }) {
+		for (const card of cards) this.cards.set(card.id, card)
+	}
+
+	hold({ owner, ...held }: { owner: string | null } & Omit<HeldCall, 'id'>) {
+		const calls = this.held.get(owner) ?? new Map<string, HeldCall>()
+		if (!calls.has(held.call)) calls.set(held.call, { id: crypto.randomUUID(), ...held })
+		this.held.set(owner, calls)
+	}
+
+	/**
+	 * A conversation's answer went to the user. Only a question can be answered with a yes out loud. What it
+	 * tried to send gets a card either way; a deletion only when it's asked about, as it may have used the Trash.
+	 */
 	said({ owner, text }: { owner: string | null; text: string }) {
-		if (!text.includes('?')) return
+		const isQuestion = text.includes('?')
+		for (const held of this.held.get(owner)?.values() ?? [])
+			if (isQuestion || held.concern === 'send')
+				this.wait({ card: { id: held.id, owner, question: text, at: Date.now(), held, described: null } })
+		if (!isQuestion) {
+			// Nothing was asked out loud, so a later yes, to something else, must not reach these. A card still does.
+			if (this.asked?.owner !== owner) this.held.delete(owner)
+			return
+		}
 		const question = (text.match(/[^.!?]*\?/g) ?? []).join(' ')
-		const isAboutThis = this.held.has(owner) || Object.values(ASKS_ABOUT).some((about) => about.test(question))
+		const isAboutThis =
+			this.held.has(owner) ||
+			this.waiting.some((card) => card.owner === owner && card.described != null) ||
+			Object.values(ASKS_ABOUT).some((about) => about.test(question))
 		this.asked = isAboutThis ? { owner, question, at: Date.now() } : null
+	}
+
+	/** A turn was stopped or failed before its answer reached the user: nobody will be asked about what it held back. */
+	abandon({ owner }: { owner: string | null }) {
+		const calls = this.held.get(owner)
+		for (const { id, call } of [...(calls?.values() ?? [])]) if (!this.cards.has(id)) calls?.delete(call)
+		if (calls?.size === 0) this.held.delete(owner)
+	}
+
+	/** Puts a card up, in place of an earlier one for another version of the same thing. */
+	wait({ card }: { card: Waiting }) {
+		for (const earlier of this.cards.values())
+			if (earlier.id !== card.id && isSameErrand({ a: earlier, b: card })) {
+				this.settle({ id: earlier.id })
+				if (earlier.held != null) this.held.get(earlier.owner)?.delete(earlier.held.call)
+			}
+		const isNew = !this.cards.has(card.id)
+		this.cards.set(card.id, card)
+		if (isNew) this.onWaiting(card)
+	}
+
+	private settle({ id }: { id: string }) {
+		if (this.cards.delete(id)) this.onSettled({ id })
+	}
+
+	/** Takes down cards nobody answered in time. */
+	expire() {
+		for (const card of this.waiting) if (Date.now() - card.at > CARD_MS) this.settle({ id: card.id })
+	}
+
+	/** The user answered a card. Returns it, or null when it's no longer waiting. */
+	answer({
+		id,
+		isApproved,
+		edited,
+	}: {
+		id: string
+		isApproved: boolean
+		/** The call's input with the user's own wording, when they changed it. */
+		edited: Record<string, unknown> | null
+	}): Waiting | null {
+		this.expire()
+		const card = this.cards.get(id)
+		if (card == null) return null
+		this.settle({ id })
+		if (this.asked?.owner === card.owner) this.asked = null
+		if (card.held == null) return card // its yes covers what the guard can't see; a call it can still gets its own card
+		const calls = this.held.get(card.owner)
+		calls?.delete(card.held.call)
+		if (calls?.size === 0) this.held.delete(card.owner)
+		if (isApproved) this.approve({ owner: card.owner, call: card.held.call, input: edited })
+		return card
+	}
+
+	private approve({
+		owner,
+		call,
+		input,
+	}: {
+		owner: string | null
+		call: string
+		input: Record<string, unknown> | null
+	}) {
+		const calls = this.approved.get(owner) ?? new Map()
+		this.approved.set(owner, calls.set(call, { until: Date.now() + ANSWER_MS, input }))
 	}
 
 	/** The user's own words: spoken (`owner` undefined, answering the last question) or typed to a task. */
@@ -407,27 +555,53 @@ export class Approvals {
 		const asked = this.asked
 		if (owner === undefined || asked?.owner === owner) this.asked = null
 		if (asked == null || (owner !== undefined && asked.owner !== owner)) return
-		const calls = this.held.get(asked.owner)
+		// Asked again without trying again: it's about what's still waiting on a card.
+		const waiting = this.waiting.flatMap(({ owner, held }) =>
+			owner === asked.owner && held != null && ASKS_ABOUT[held.concern].test(asked.question) ? [held] : [],
+		)
+		const calls =
+			this.held.get(asked.owner) ??
+			(waiting.length > 0 ? new Map(waiting.map((held) => [held.call, held])) : undefined)
 		this.held.delete(asked.owner)
 		this.open.delete(asked.owner)
-		if (Date.now() - asked.at > ANSWER_MS || !isYes({ text })) return
-		const until = Date.now() + ANSWER_MS
-		if (calls == null) {
-			this.open.set(asked.owner, { question: asked.question, until })
-			return
+		if (Date.now() - asked.at > ANSWER_MS) return
+		const isApproved = isYes({ text })
+		const about = this.waiting.filter(
+			(card) => card.owner === asked.owner && (card.held == null || calls?.has(card.held.call)),
+		)
+		if (isApproved || SAYS_NO.test(text.trim())) for (const card of about) this.settle({ id: card.id })
+		if (!isApproved) return
+		if (calls == null) this.open.set(asked.owner, { question: asked.question, until: Date.now() + ANSWER_MS })
+		else {
+			this.approved.delete(asked.owner)
+			for (const call of calls.keys()) this.approve({ owner: asked.owner, call, input: null })
 		}
-		this.approved.set(asked.owner, new Map([...calls].map((call) => [call, until])))
 	}
 
-	/** Whether the user said yes to this call; that yes is then used up. */
-	take({ owner, call, concern }: { owner: string | null; call: string; concern: Concern }): boolean {
-		const until = this.approved.get(owner)?.get(call)
+	/** Whether the user said yes to this call, and the input to run it with if they edited it. That yes is then used up. */
+	take({
+		owner,
+		call,
+		concern,
+	}: {
+		owner: string | null
+		call: string
+		concern: Concern
+	}): { input: Record<string, unknown> | null } | null {
+		const yes = this.approved.get(owner)?.get(call) ?? this.takeOpen({ owner, concern })
 		this.approved.get(owner)?.delete(call)
-		if (until != null) return Date.now() <= until
+		if (yes == null || Date.now() > yes.until) return null
+		// It's happening now: a card still up for it could make it happen twice.
+		for (const card of this.waiting)
+			if (card.owner === owner && card.held?.call === call) this.settle({ id: card.id })
+		return { input: yes.input }
+	}
+
+	private takeOpen({ owner, concern }: { owner: string | null; concern: Concern }) {
 		const open = this.open.get(owner)
-		if (open == null || !ASKS_ABOUT[concern].test(open.question)) return false
+		if (open == null || !ASKS_ABOUT[concern].test(open.question)) return null
 		this.open.delete(owner)
-		return Date.now() <= open.until
+		return { until: open.until, input: null }
 	}
 
 	forget({ owner }: { owner: string | null }) {
@@ -435,7 +609,20 @@ export class Approvals {
 		this.approved.delete(owner)
 		this.open.delete(owner)
 		if (this.asked?.owner === owner) this.asked = null
+		for (const card of this.waiting) if (card.owner === owner) this.settle({ id: card.id })
 	}
+}
+
+/** Who or what a call is for: the same for a draft and its corrected version. */
+function errandOf({ held }: { held: HeldCall }): string {
+	const { to, recipient, recipients, channel, channel_id, thread_id, command } = held.input
+	return JSON.stringify([held.name, to, recipient, recipients, channel, channel_id, thread_id, command])
+}
+
+function isSameErrand({ a, b }: { a: Waiting; b: Waiting }): boolean {
+	if (a.owner !== b.owner) return false
+	if (a.held == null || b.held == null) return a.held == null && b.held == null
+	return errandOf({ held: a.held }) === errandOf({ held: b.held })
 }
 
 const INSTEAD: Record<Concern, string> = {
@@ -460,14 +647,20 @@ export function makeGuard({ owner, approvals }: { owner: string | null; approval
 					concern = 'delete' // unreadable: ask rather than assume
 				}
 				if (concern == null) return {}
-				// Not a Bash call's description, which the model may word differently the second time.
-				const command = (input as { command?: unknown } | null)?.command
-				const call = JSON.stringify([name, typeof command === 'string' ? command.trim() : input])
-				if (approvals.take({ owner, call, concern })) {
-					log({ msg: `guard: ${concern} approved by the user` })
-					return {}
+				const call = callKey({ name, input })
+				const yes = approvals.take({ owner, call, concern })
+				if (yes != null) {
+					log({ msg: `guard: ${concern} approved by the user${yes.input == null ? '' : ', with changes'}` })
+					if (yes.input == null) return {}
+					return {
+						hookSpecificOutput: {
+							hookEventName: 'PreToolUse',
+							permissionDecision: 'allow',
+							updatedInput: yes.input,
+						},
+					}
 				}
-				approvals.hold({ owner, call })
+				approvals.hold({ owner, call, name, input: (input ?? {}) as Record<string, unknown>, concern })
 				log({ msg: `guard: held back a ${concern} (${name})` })
 				return {
 					hookSpecificOutput: {
@@ -475,7 +668,7 @@ export function makeGuard({ owner, approvals }: { owner: string | null; approval
 						permissionDecision: 'deny',
 						permissionDecisionReason:
 							`Held back by Bol. ${INSTEAD[concern]}: end your turn now with one short spoken question saying exactly what will happen, ` +
-							`e.g. "Send Sam the email saying you'll be late?". When they've said yes, make exactly this same call again. ` +
+							`e.g. "Send Sam the email saying you'll be late?". They also see it on a card with Yes and No. When they've said yes, make exactly this same call again. ` +
 							`If they already did, ask them to answer with just "yes". Never look for another way around this.`,
 					},
 				}
