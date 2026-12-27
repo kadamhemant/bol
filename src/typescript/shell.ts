@@ -11,6 +11,8 @@ export type ShellCommand = {
 	separator: string
 	/** A heredoc or here-string fed to it. */
 	input: string | null
+	/** Files its output is written to (`> report.txt`). */
+	writes: { word: Word; isAppend: boolean }[]
 }
 
 const VARIABLE = /^[A-Za-z_]\w*/
@@ -40,7 +42,9 @@ export function parseShell({ script }: { script: string }): { commands: ShellCom
 	let words: Word[] = []
 	let input: string | null = null
 	let separator = ''
-	let next: 'word' | 'skip' | 'input' = 'word'
+	let writes: ShellCommand['writes'] = []
+	let isAppend = false
+	let next: 'word' | 'skip' | 'input' | 'write' = 'word'
 	let heredocs: { delimiter: string; isIndented: boolean; isQuoted: boolean; owner: ShellCommand | null }[] = []
 	let i = 0
 
@@ -53,19 +57,21 @@ export function parseShell({ script }: { script: string }): { commands: ShellCom
 	const endWord = () => {
 		if (word == null) return
 		if (next === 'word') words.push(word)
+		else if (next === 'write') writes.push({ word, isAppend })
 		else if (next === 'input') input = word.map((p) => ('text' in p ? p.text : '')).join('')
 		next = 'word'
 		word = null
 	}
 	const endCommand = (by: string) => {
 		endWord()
-		if (words.length > 0) {
-			const command = { words, separator, input }
+		if (words.length > 0 || writes.length > 0) {
+			const command = { words, separator, input, writes }
 			commands.push(command)
 			for (const heredoc of heredocs) heredoc.owner ??= command
 			separator = by
 		} else if (by !== '\n') separator = by
 		words = []
+		writes = []
 		input = null
 	}
 	/** At a `$` or a backtick: adds what it stands for and moves past it. */
@@ -181,8 +187,12 @@ export function parseShell({ script }: { script: string }): { commands: ShellCom
 			const last: Piece | undefined = (word as Word | null)?.at(-1)
 			if (last != null && 'text' in last && /^\d+$/.test(last.text)) word = null
 			endWord()
-			i += /^(&>>?|>>|>\||>&|<&|<>|>|<)/.exec(script.slice(i))![0].length
-			next = 'skip'
+			const operator = /^(&>>?|>>|>\||>&|<&|<>|>|<)/.exec(script.slice(i))![0]
+			i += operator.length
+			isAppend = operator.endsWith('>>')
+			// `2>&1` copies a stream; `>&file` writes one.
+			const isCopy = /&$/.test(operator) && /^(\d+|-)/.test(script.slice(i))
+			next = operator === '<' || operator === '<&' || isCopy ? 'skip' : 'write'
 		} else if (/[;&|()]/.test(c)) {
 			const operator = /^(&&|\|\||;;|\|&|.)/.exec(script.slice(i))![0]
 			endCommand(operator)

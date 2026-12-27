@@ -4,9 +4,10 @@
 
 import { readFile, rename, writeFile } from 'node:fs/promises'
 import { z } from 'zod'
-import { APPROVALS_FILE } from './constants'
+import { APPROVALS_FILE, WORKSPACE_DIR } from './constants'
 import { callKey, CARD_MS, type Concern, type Waiting } from './guard'
 import { log } from './protocol'
+import { labelOf, standingYes, titleOfTool } from './unattended'
 
 export type CardField = { key: string; label: string; value: string; isEditable: boolean }
 export type Card = {
@@ -19,6 +20,8 @@ export type Card = {
 	question: string
 	/** The model wrote what's on the card: it isn't the exact thing that will happen. */
 	isDescribed: boolean
+	/** What "Always allow in this routine" would cover, or null when the card doesn't offer it. */
+	always: string | null
 	fields: CardField[]
 }
 
@@ -26,6 +29,9 @@ const REASONS: Record<Concern, string> = {
 	send: 'Sends, posts or pays for something',
 	delete: 'Deletes something permanently',
 	discard: 'Throws away work that isn’t saved elsewhere',
+	change: 'A routine wants to change this',
+	run: 'A routine wants to run a command that could do anything',
+	fetch: 'A routine wants to open a page you didn’t name',
 }
 
 /** The fields that hold wording, which the user can change without changing who gets it or what it does. */
@@ -52,16 +58,6 @@ function isEditable({ key, held }: { key: string; held: NonNullable<Waiting['hel
 	return TEXTS.has(key) && !hasSecondCopy
 }
 
-/** "thread_ts" and "threadTs" as "Thread ts". */
-function labelOf({ key }: { key: string }): string {
-	const words = key
-		.replace(/([a-z\d])([A-Z])/g, '$1 $2')
-		.replace(/[_-]+/g, ' ')
-		.toLowerCase()
-		.trim()
-	return words.charAt(0).toUpperCase() + words.slice(1)
-}
-
 function shown({ value }: { value: unknown }): string {
 	const isList = Array.isArray(value) && value.every((item) => typeof item === 'string')
 	const text = typeof value === 'string' ? value : isList ? value.join(', ') : JSON.stringify(value, null, 2)
@@ -69,9 +65,11 @@ function shown({ value }: { value: unknown }): string {
 }
 
 function titleOf({ name, input }: { name: string; input: Record<string, unknown> }): string {
-	const [, server, tool] = /^mcp__(.+?)__(.+)$/.exec(name) ?? []
-	if (server == null || tool == null) return typeof input.command === 'string' ? 'Run a command' : name
-	return `${labelOf({ key: server.replace(/^claude_ai_/, '') })}: ${labelOf({ key: tool }).toLowerCase()}`
+	const title = titleOfTool({ name })
+	if (title != null) return title
+	if (typeof input.command === 'string') return 'Run a command'
+	if (name === 'WebFetch') return 'Open a web page'
+	return /^(?:Write|Edit|MultiEdit|NotebookEdit)$/.test(name) ? 'Change a file' : name
 }
 
 /** What the app shows. Every field of the call is on it, so nothing about it is hidden. */
@@ -84,6 +82,7 @@ export function cardOf({ waiting }: { waiting: Waiting }): Card {
 			title: described?.title ?? question,
 			reason: 'Bol’s own description, not the exact content',
 			isDescribed: true,
+			always: null,
 			fields: (described?.details ?? []).map(({ label, value }, i) => ({
 				key: String(i),
 				label,
@@ -98,6 +97,7 @@ export function cardOf({ waiting }: { waiting: Waiting }): Card {
 		title: titleOf(held),
 		reason: REASONS[held.concern],
 		isDescribed: false,
+		always: held.standing == null ? null : shown({ value: held.standing.label }),
 		fields: Object.entries(held.input)
 			.filter(([, value]) => value !== undefined)
 			.sort(([a], [b]) => place(a) - place(b))
@@ -142,7 +142,9 @@ const SavedSchema = z.object({
 		.object({
 			name: z.string(),
 			input: z.record(z.string(), z.unknown()),
-			concern: z.enum(['delete', 'discard', 'send']),
+			concern: z.enum(['delete', 'discard', 'send', 'change', 'run', 'fetch']),
+			/** Only that it's offered: what it covers is worked out again from the input the card shows. */
+			hasStanding: z.boolean().default(false),
 		})
 		.nullable(),
 	described: z
@@ -154,7 +156,15 @@ export type SavedCard = { card: Waiting; threadId: string | null }
 /** Replaces the file whole, so a crash halfway leaves the previous one. */
 let saving = Promise.resolve()
 export function saveCards({ cards }: { cards: SavedCard[] }) {
-	const text = JSON.stringify(cards.map(({ card, threadId }) => SavedSchema.parse({ ...card, threadId })))
+	const text = JSON.stringify(
+		cards.map(({ card, threadId }) =>
+			SavedSchema.parse({
+				...card,
+				threadId,
+				held: card.held == null ? null : { ...card.held, hasStanding: card.held.standing != null },
+			}),
+		),
+	)
 	saving = saving
 		.then(async () => {
 			const draft = `${APPROVALS_FILE}.new`
@@ -168,6 +178,12 @@ export function saveCards({ cards }: { cards: SavedCard[] }) {
 /** Resolves once every save so far is on disk. */
 export const cardsSaved = () => saving
 
+function heldAgain({ id, held }: { id: string; held: NonNullable<z.infer<typeof SavedSchema>['held']> }) {
+	const { hasStanding, ...call } = held
+	const cwd = process.env.BOL_CWD ?? WORKSPACE_DIR
+	return { ...call, id, call: callKey(call), standing: hasStanding ? standingYes({ ...call, cwd }) : null }
+}
+
 /** The cards still waiting when Bol last stopped, without the ones that have been waiting too long. */
 export async function loadCards(): Promise<SavedCard[]> {
 	const text = await readFile(APPROVALS_FILE, 'utf8').catch(() => '')
@@ -180,7 +196,7 @@ export async function loadCards(): Promise<SavedCard[]> {
 			.map(({ threadId, held, ...card }) => ({
 				threadId,
 				// What a yes lets through always comes from the input the card shows.
-				card: { ...card, held: held == null ? null : { ...held, id: card.id, call: callKey(held) } },
+				card: { ...card, held: held == null ? null : heldAgain({ id: card.id, held }) },
 			}))
 	} catch (e) {
 		log({ msg: `approvals unreadable: ${(e as Error).name}` })

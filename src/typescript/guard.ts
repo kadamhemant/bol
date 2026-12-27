@@ -4,7 +4,8 @@
 // arrives from the app, lets that call through, once.
 //
 // It reads commands and tool names, so it can't see everything: what a click on a web page does, or what a script
-// file does when it's run. SAFETY_PROMPT asks for the same there.
+// file does when it's run. SAFETY_PROMPT asks for the same there. A routine's run, with nobody watching, is held to
+// more: what can't be told to be harmless waits too (see unattended.ts), and only a card counts as its yes.
 
 import { realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
@@ -12,9 +13,16 @@ import { basename, dirname, join, resolve } from 'node:path'
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk'
 import { log } from './protocol'
 import { parseShell, type Word } from './shell'
+import {
+	checkUnattended,
+	standingYes,
+	type StandingYes,
+	type UnattendedConcern,
+	type UnattendedRun,
+} from './unattended'
 
-/** Why a call needs the user's yes. */
-export type Concern = 'delete' | 'discard' | 'send'
+/** Why a call needs the user's yes. The unattended ones only come up in a routine's run. */
+export type Concern = 'delete' | 'discard' | 'send' | Exclude<UnattendedConcern, 'never'>
 
 // MARK: Shell commands
 
@@ -374,7 +382,7 @@ export function isYes({ text }: { text: string }): boolean {
 }
 
 /** What a question has to be about for its yes to cover a call that wasn't tried before asking. */
-const ASKS_ABOUT: Record<Concern, RegExp> = {
+const ASKS_ABOUT: Partial<Record<Concern, RegExp>> = {
 	delete: /\b(?:delet|eras|remov|empty|wip|permanent|for good|get rid)/i,
 	discard: /\b(?:discard|throw|los[ei]|undo|revert|reset|drop|delet|overwrit)/i,
 	send: /\b(?:send|repl|post|publish|comment|e-?mail|messag|text|forward|invit|shar|submit|buy|purchas|order|book|pay|transfer|refund|subscri|open (?:the|a|this) (?:pull request|issue)|creat)/i,
@@ -388,6 +396,8 @@ export type HeldCall = {
 	name: string
 	input: Record<string, unknown>
 	concern: Concern
+	/** What "Always allow in this routine" would cover, where a routine's run made it and that's offered. */
+	standing: StandingYes | null
 }
 
 /** Something waiting for the user's yes or no on a card (see approval-card.ts). */
@@ -438,13 +448,21 @@ export class Approvals {
 	private cards = new Map<string, Waiting>()
 	private onWaiting: (card: Waiting) => void
 	private onSettled: (args: { id: string }) => void
+	private onExpired: (card: Waiting) => void
 
 	constructor({
 		onWaiting = () => {},
 		onSettled = () => {},
-	}: { onWaiting?: (card: Waiting) => void; onSettled?: (args: { id: string }) => void } = {}) {
+		onExpired = () => {},
+	}: {
+		onWaiting?: (card: Waiting) => void
+		onSettled?: (args: { id: string }) => void
+		/** Nobody answered in time; it has been taken down. */
+		onExpired?: (card: Waiting) => void
+	} = {}) {
 		this.onWaiting = onWaiting
 		this.onSettled = onSettled
+		this.onExpired = onExpired
 	}
 
 	/** Everything waiting for an answer, oldest first. */
@@ -465,13 +483,21 @@ export class Approvals {
 
 	/**
 	 * A conversation's answer went to the user. Only a question can be answered with a yes out loud. What it
-	 * tried to send gets a card either way; a deletion only when it's asked about, as it may have used the Trash.
+	 * tried to send or change gets a card either way; the rest only when it's asked about, as it may have found
+	 * another way (the Trash).
 	 */
-	said({ owner, text }: { owner: string | null; text: string }) {
+	said({ owner, text, isUnattended = false }: { owner: string | null; text: string; isUnattended?: boolean }) {
 		const isQuestion = text.includes('?')
 		for (const held of this.held.get(owner)?.values() ?? [])
-			if (isQuestion || held.concern === 'send')
+			if (isQuestion || held.concern === 'send' || held.concern === 'change')
 				this.wait({ card: { id: held.id, owner, question: text, at: Date.now(), held, described: null } })
+		if (isUnattended) {
+			// What a routine's run asks may be worded by a stranger's email, and nobody may be listening: only its
+			// card counts, and a yes out loud right after it must not reach an earlier question either.
+			this.held.delete(owner)
+			if (isQuestion) this.asked = null
+			return
+		}
 		if (!isQuestion) {
 			// Nothing was asked out loud, so a later yes, to something else, must not reach these. A card still does.
 			if (this.asked?.owner !== owner) this.held.delete(owner)
@@ -481,7 +507,7 @@ export class Approvals {
 		const isAboutThis =
 			this.held.has(owner) ||
 			this.waiting.some((card) => card.owner === owner && card.described != null) ||
-			Object.values(ASKS_ABOUT).some((about) => about.test(question))
+			Object.values(ASKS_ABOUT).some((about) => about?.test(question))
 		this.asked = isAboutThis ? { owner, question, at: Date.now() } : null
 	}
 
@@ -510,7 +536,11 @@ export class Approvals {
 
 	/** Takes down cards nobody answered in time. */
 	expire() {
-		for (const card of this.waiting) if (Date.now() - card.at > CARD_MS) this.settle({ id: card.id })
+		for (const card of this.waiting)
+			if (Date.now() - card.at > CARD_MS) {
+				this.settle({ id: card.id })
+				this.onExpired(card)
+			}
 	}
 
 	/** The user answered a card. Returns it, or null when it's no longer waiting. */
@@ -557,7 +587,7 @@ export class Approvals {
 		if (asked == null || (owner !== undefined && asked.owner !== owner)) return
 		// Asked again without trying again: it's about what's still waiting on a card.
 		const waiting = this.waiting.flatMap(({ owner, held }) =>
-			owner === asked.owner && held != null && ASKS_ABOUT[held.concern].test(asked.question) ? [held] : [],
+			owner === asked.owner && held != null && ASKS_ABOUT[held.concern]?.test(asked.question) ? [held] : [],
 		)
 		const calls =
 			this.held.get(asked.owner) ??
@@ -599,7 +629,7 @@ export class Approvals {
 
 	private takeOpen({ owner, concern }: { owner: string | null; concern: Concern }) {
 		const open = this.open.get(owner)
-		if (open == null || !ASKS_ABOUT[concern].test(open.question)) return null
+		if (open == null || ASKS_ABOUT[concern]?.test(open.question) !== true) return null
 		this.open.delete(owner)
 		return { until: open.until, input: null }
 	}
@@ -630,23 +660,78 @@ const INSTEAD: Record<Concern, string> = {
 	discard:
 		'This would throw work away. Keep a copy first, in the same command (`git stash push --include-untracked && …`). Only if the user asked to discard it, ask them',
 	send: 'This sends, posts or pays for something, which needs the user’s yes even if they asked for it. Ask them',
+	change: 'This changes something others or later work rely on, or replaces one of the user’s files, and nobody is watching this run. If it can be done without (a new file under another name), do that. Otherwise ask them',
+	run: 'Nobody is watching this run, and this command could do more than read or file documents. Use the plain ones: ls, cat, grep, find, mkdir, `mv -n` and `cp -n`, trash. If it truly takes this one, ask them',
+	fetch: 'Nobody is watching this run, and its instructions don’t name this website, so opening it could give away what you’ve read. Do without it, or use WebSearch. If it truly takes this page, ask them',
 }
 
+/** What the model hears when a call isn't possible in a routine's run at all. */
+const NEVER =
+	'Not possible in a routine: nobody is watching, so this run can’t click, type or operate apps and web pages, use the clipboard, or change what Bol remembers. ' +
+	'Do it with files, web search or a connected service’s own tools, or leave it and say so in your final message. Never look for another way around this.'
+
+/** Bol's own records of what may run by itself, and what waits for a yes. Nothing Claude runs may write them. */
+const CONTROL_FILES = /\b(?:routines|routine-permissions|approvals)\.json\b/
+
+function touchesControlFiles({ name, input, cwd }: { name: string; input: unknown; cwd: string }): boolean {
+	const { command, file_path } = (input ?? {}) as { command?: unknown; file_path?: unknown }
+	const isNear = (text: string) => text.includes('.bol') || cwd.includes('/.bol')
+	if (typeof command === 'string') return CONTROL_FILES.test(command) && isNear(command)
+	return name !== 'Read' && typeof file_path === 'string' && CONTROL_FILES.test(file_path) && isNear(file_path)
+}
+
+const deny = ({ reason }: { reason: string }) => ({
+	hookSpecificOutput: {
+		hookEventName: 'PreToolUse' as const,
+		permissionDecision: 'deny' as const,
+		permissionDecisionReason: reason,
+	},
+})
+
 /** Runs before every tool call of a conversation, its subagents' included. */
-export function makeGuard({ owner, approvals }: { owner: string | null; approvals: Approvals }): HookCallbackMatcher {
+export function makeGuard({
+	owner,
+	approvals,
+	run = null,
+}: {
+	owner: string | null
+	approvals: Approvals
+	/** Set for a routine's run. */
+	run?: UnattendedRun | null
+}): HookCallbackMatcher {
 	return {
 		hooks: [
 			async (event) => {
 				if (event.hook_event_name !== 'PreToolUse') return {}
 				const { tool_name: name, tool_input: input, cwd } = event
-				let concern: Concern | null
+				const fields = (input ?? {}) as Record<string, unknown>
+				if (touchesControlFiles({ name, input, cwd })) {
+					log({ msg: `guard: refused access to Bol's own records (${name})` })
+					return deny({
+						reason: 'Those are Bol’s own records, which only Bol writes. Use its routine tools.',
+					})
+				}
+				let concern: Concern | 'never' | null
 				try {
 					concern = check({ name, input, cwd })
+					if (run != null) {
+						run.addresses.wrote({ name, input })
+						concern ??= checkUnattended({ name, input: fields, cwd, run })
+					}
 				} catch (e) {
 					log({ msg: `guard failed on ${name}: ${(e as Error).name}` })
 					concern = 'delete' // unreadable: ask rather than assume
 				}
 				if (concern == null) return {}
+				if (concern === 'never') {
+					log({ msg: `guard: not in a routine (${name})` })
+					return deny({ reason: NEVER })
+				}
+				const standing = run == null ? null : standingYes({ name, input: fields, concern, cwd })
+				if (standing != null && run?.isAllowed({ key: standing.key }) === true) {
+					log({ msg: `guard: ${concern} always allowed in this routine` })
+					return {}
+				}
 				const call = callKey({ name, input })
 				const yes = approvals.take({ owner, call, concern })
 				if (yes != null) {
@@ -660,18 +745,20 @@ export function makeGuard({ owner, approvals }: { owner: string | null; approval
 						},
 					}
 				}
-				approvals.hold({ owner, call, name, input: (input ?? {}) as Record<string, unknown>, concern })
+				approvals.hold({ owner, call, name, input: fields, concern, standing })
 				log({ msg: `guard: held back a ${concern} (${name})` })
-				return {
-					hookSpecificOutput: {
-						hookEventName: 'PreToolUse',
-						permissionDecision: 'deny',
-						permissionDecisionReason:
-							`Held back by Bol. ${INSTEAD[concern]}: end your turn now with one short spoken question saying exactly what will happen, ` +
-							`e.g. "Send Sam the email saying you'll be late?". They also see it on a card with Yes and No. When they've said yes, make exactly this same call again. ` +
-							`If they already did, ask them to answer with just "yes". Never look for another way around this.`,
-					},
-				}
+				if (run != null)
+					return deny({
+						reason:
+							`Held back by Bol. ${INSTEAD[concern]}: finish everything else first, then end your turn with one short spoken question saying exactly what will happen. ` +
+							`They answer on a card, maybe hours later, and you'll be told. When they've said yes, make exactly this same call again. Never look for another way around this.`,
+					})
+				return deny({
+					reason:
+						`Held back by Bol. ${INSTEAD[concern]}: end your turn now with one short spoken question saying exactly what will happen, ` +
+						`e.g. "Send Sam the email saying you'll be late?". They also see it on a card with Yes and No. When they've said yes, make exactly this same call again. ` +
+						`If they already did, ask them to answer with just "yes". Never look for another way around this.`,
+				})
 			},
 		],
 	}

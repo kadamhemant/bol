@@ -8,7 +8,9 @@ import { BOL_PROMPT, CLAUDE_BINARY, DEFAULT_PROMPT_FILE, MEMORY_DIR, THREADS_DIR
 import { resolveControl } from './control'
 import { watchCustomServers } from './mcp-config'
 import { Command, describeBadCommand, emit, log } from './protocol'
+import { routinesSaved } from './routine-store'
 import {
+	act,
 	answerApproval,
 	closeSession,
 	continueSession,
@@ -16,8 +18,11 @@ import {
 	expireApprovals,
 	interruptSession,
 	loadApprovals,
+	loadRoutines,
+	settleRoutines,
 	loadTasks,
 	messageTask,
+	planUsed,
 	reloadCustomServers,
 	requestMcpStatus,
 	resetSession,
@@ -35,8 +40,10 @@ await Promise.all([MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR].map((dir) => mkdir(di
 await writeFile(DEFAULT_PROMPT_FILE, BOL_PROMPT.trim() + '\n').catch(() => {})
 
 await loadTasks()
+const routines = await loadRoutines()
 await resumeSession()
 await loadApprovals()
+settleRoutines()
 
 const rl = createInterface({ input: process.stdin })
 
@@ -78,7 +85,19 @@ rl.on('line', async (line) => {
 			forgetThread({ sessionId: cmd.sessionId })
 			break
 		case 'answerApproval':
-			answerApproval({ id: cmd.id, isApproved: cmd.isApproved, edits: cmd.edits ?? {}, seq: cmd.seq ?? null })
+			answerApproval({
+				id: cmd.id,
+				isApproved: cmd.isApproved,
+				edits: cmd.edits ?? {},
+				seq: cmd.seq ?? null,
+				isAlways: cmd.isAlways ?? false,
+			})
+			break
+		case 'routine':
+			await act({ id: cmd.id, action: cmd.action, key: cmd.key })
+			break
+		case 'planUsage':
+			planUsed({ percent: cmd.percent, limit: cmd.limit })
 			break
 		case 'controlResult':
 			await resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
@@ -90,7 +109,7 @@ rl.on('line', async (line) => {
 
 async function quit() {
 	closeSession()
-	await Promise.all([taskStatesSaved(), cardsSaved()]) // the next Bol carries on from these
+	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved()]) // the next Bol carries on from these
 	process.exit(0)
 }
 rl.on('close', quit)
@@ -102,3 +121,7 @@ emit({ type: 'ready' })
 sendApprovals()
 setInterval(expireApprovals, 10 * 60_000)
 resumeTasks()
+routines.send()
+// Often enough to start on time; after a sleep, the first look works out what became due meanwhile. The app has a
+// moment to say how much of the plan is used before anything starts.
+setInterval(() => void routines.routines.tick(), 10_000)

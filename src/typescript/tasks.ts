@@ -11,13 +11,22 @@ import { log } from './protocol'
 export type TaskStatus = 'running' | 'done' | 'failed' | 'stopped'
 
 /** One line of ~/.bol/tasks.jsonl: which session a task is, and which thread started it. */
-export type TaskRecord = { taskId: string; name: string; sessionId: string; threadId: string | null; at: string }
+export type TaskRecord = {
+	taskId: string
+	name: string
+	sessionId: string
+	threadId: string | null
+	/** Set for a routine's run, which stays held to more for as long as it can be messaged (see unattended.ts). */
+	routineId: string | null
+	at: string
+}
 
 const TaskRecordSchema = z.object({
 	taskId: z.string(),
 	name: z.string(),
 	sessionId: z.string(),
 	threadId: z.string().nullable(),
+	routineId: z.string().nullable().default(null),
 	at: z.string(),
 })
 
@@ -68,6 +77,7 @@ export const TaskStateSchema = z.object({
 	/** Its plan, in order, and how many of those are finished. Files from before it had one lack both. */
 	steps: z.array(z.string()).default([]),
 	stepsDone: z.number().default(0),
+	routineId: z.string().nullable().default(null),
 	at: z.string(),
 })
 export type TaskState = z.infer<typeof TaskStateSchema>
@@ -263,10 +273,14 @@ The user's Claude Code skills are available through the Skill tool. When they na
 If an MCP server or connector needs the user to sign in, call sign_in_to_server and tell them to finish in the browser.
 `
 
-export function taskPrompt({ name }: { name: string }) {
+export function taskPrompt({ name, isRoutine }: { name: string; isRoutine: boolean }) {
+	// A routine's run has no report_progress: nobody asked just now, so only its result is worth hearing.
+	const progress = isRoutine
+		? ''
+		: ` On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done.`
 	return `
 # You are a task
-You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later.
+You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on.${progress} When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later.
 
 The user can look at how far along you are. If the work has three or more distinct stages (research, a document, a change to a project, anything likely to pass half a minute), call update_steps with your plan alongside your first tool call, then again alongside the next tool call each time a stage is finished, not all at the end. For a single quick action, don't.
 `

@@ -7,7 +7,12 @@
 //                    | {type:"mcpSignIn", name}
 //                    | {type:"forgetThread", sessionId}: the user deleted that thread (and its tasks)
 //                    | {type:"answerApproval", id, isApproved, edits?, seq?}: Yes or No on a card; `edits` holds the
-//                      user's wording by field key, `seq` numbers it as a request when the conversation asked
+//                      user's wording by field key, `seq` numbers it as a request when the conversation asked;
+//                      `isAlways` is "Always allow in this routine", only ever from the user's own key or mouse
+//                    | {type:"routine", id, action, key?}: run, pause, resume or delete one, or `disallow` what `key`
+//                      stands for
+//                    | {type:"planUsage", percent, limit}: how much of the Claude plan is used (null if that isn't
+//                      known), and from how much on routines wait
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
 //                    | {type:"result", text, isError, seq, notificationSeq?, isInterrupted?, isDelegated?, delegatedJobs?}
 //                    | {type:"announcement", text, seq}: the thread is handing the request to a task; said at once
@@ -21,8 +26,14 @@
 //                    | {type:"mcpSignIn", name, url, error}: a server's sign-in page was opened (or couldn't be)
 //                    | {type:"mcpSignInDone", name, status}: it connected, failed, or the sign-in timed out
 //                    | {type:"approval", id, job, name, title, reason, question, isDescribed, fields: [{key, label, value,
-//                      isEditable}]}: something waits for the user's yes; `job` and `name` are null for the conversation
+//                      isEditable}], always}: something waits for the user's yes; `job` and `name` are null for the
+//                      conversation; `always` says what "Always allow in this routine" covers, null if not offered
 //                    | {type:"approvalDone", id}: it was answered, withdrawn, or waited too long
+//                    | {type:"routines", isPlanPaused, routines: [{id, name, instructions, schedule, isEnabled, isQuiet,
+//                      nextAt, pausedBecause, last: {at, status, text, job}, allowed: [{key, label}]}]}: all of them, after
+//                      `ready` and whenever something about one changes
+//                    | {type:"routineNotice", id, title, text}: something about routines the user should know; `id` is
+//                      null when it's about several
 // Every waiting approval is sent again after `ready`.
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
@@ -59,7 +70,15 @@ export const Command = z.discriminatedUnion('type', [
 		isApproved: z.boolean(),
 		edits: z.record(z.string(), z.string()).optional(),
 		seq: z.number().optional(),
+		isAlways: z.boolean().optional(),
 	}),
+	z.object({
+		type: z.literal('routine'),
+		id: z.string(),
+		action: z.enum(['run', 'pause', 'resume', 'delete', 'disallow']),
+		key: z.string().optional(),
+	}),
+	z.object({ type: z.literal('planUsage'), percent: z.number().nullable(), limit: z.number().min(1).max(100) }),
 	z.object({
 		type: z.literal('controlResult'),
 		id: z.string(),

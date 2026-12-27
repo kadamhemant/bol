@@ -15,6 +15,10 @@ export const TASKS_FILE = join(BOL_DIR, 'tasks.jsonl')
 export const TASK_STATES_FILE = join(BOL_DIR, 'task-states.json')
 /** The questions waiting for a yes or no on a card (see approval-card.ts). */
 export const APPROVALS_FILE = join(BOL_DIR, 'approvals.json')
+/** What Bol does by itself and when, and how the last run of each went (see routines.ts). */
+export const ROUTINES_FILE = join(BOL_DIR, 'routines.json')
+/** What the user chose "Always allow in this routine" for (see routine-store.ts). */
+export const ROUTINE_PERMISSIONS_FILE = join(BOL_DIR, 'routine-permissions.json')
 /** Where Bol's Claude Code runs unless Settings picks another folder: its sessions get their own project, apart from yours. */
 export const WORKSPACE_DIR = join(BOL_DIR, 'workspace')
 export const CLAUDE_PROJECTS_DIR = join(homedir(), '.claude', 'projects')
