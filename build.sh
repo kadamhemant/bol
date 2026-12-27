@@ -4,12 +4,21 @@
 # Bun and Swift are needed to build only: the brain ships as a single compiled executable.
 # Env: BOL_VERSION / BOL_BUILD (Info.plist versions; release.sh sets them), BOL_SIGN_IDENTITY (a "Developer ID
 # Application: …" identity: signs with the hardened runtime for notarization; without it, local signing),
-# BOL_UNIVERSAL=1 (arm64 + x86_64 app and brain, as release.sh builds; default: this Mac's architecture only).
+# BOL_UNIVERSAL=1 (arm64 + x86_64 app and brain, as release.sh builds; default: this Mac's architecture only),
+# BOL_DEV_HOOKS=1 (for tests and demo recordings: other programs can then give Bol requests as if the user had
+# spoken, so such a build goes to build/dev/Bol.app and can't be installed or signed for release).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$PWD"
 APP="$ROOT/build/Bol.app"
 BRAIN="$ROOT/build/brain"
+SWIFT_FLAGS=()
+if [[ "${BOL_DEV_HOOKS:-0}" == 1 ]]; then
+  [[ -z "${BOL_SIGN_IDENTITY:-}" && $# == 0 ]] || { echo "✘ A build with BOL_DEV_HOOKS can't be signed for release, installed or run from here"; exit 1; }
+  APP="$ROOT/build/dev/Bol.app"
+  # Its own build folder, so nothing compiled with the hooks can end up in a normal build.
+  SWIFT_FLAGS=(--scratch-path "$ROOT/.build/dev-hooks" -Xswiftc -DBOL_DEV_HOOKS)
+fi
 VERSION="${BOL_VERSION:-0.1.0}"
 BUILD="${BOL_BUILD:-1}"
 
@@ -40,17 +49,21 @@ echo "→ Compiling Swift (${ARCHS[*]})"
 SLICES=()
 for ARCH in "${ARCHS[@]}"; do
   TRIPLE=(--triple "$ARCH-apple-macosx14.0")
-  if ! SWIFT_LOG="$(swift build -c release "${TRIPLE[@]}" 2>&1)"; then
+  if ! SWIFT_LOG="$(swift build -c release "${TRIPLE[@]}" "${SWIFT_FLAGS[@]}" 2>&1)"; then
     print -r -- "$SWIFT_LOG" | grep -E "error:" | sort -u
     echo "✘ Swift build failed ($ARCH)"
     exit 1
   fi
   # Copy the slice out now: newer SwiftPM gives every --triple the same bin path, so the next build overwrites it.
-  cp "$(swift build -c release "${TRIPLE[@]}" --show-bin-path)/Bol" "$ROOT/build/Bol-$ARCH"
+  cp "$(swift build -c release "${TRIPLE[@]}" "${SWIFT_FLAGS[@]}" --show-bin-path)/Bol" "$ROOT/build/Bol-$ARCH"
   SLICES+=("$ROOT/build/Bol-$ARCH")
 done
 BIN="$ROOT/build/Bol"
 lipo -create "${SLICES[@]}" -output "$BIN"
+if [[ ${#SWIFT_FLAGS} == 0 ]] && LC_ALL=C grep -qa "BolDevHooks" "$BIN"; then
+  echo "✘ The developer hooks are in a normal build"
+  exit 1
+fi
 
 echo "→ Rendering app icon"
 ICONSET="$(mktemp -d)/bol.iconset"; mkdir -p "$ICONSET"

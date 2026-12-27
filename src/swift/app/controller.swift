@@ -643,27 +643,29 @@ final class Controller {
 		}
 	}
 
-	/// Dev-only (defaults BolDevHooks): play a typed request as if it had been dictated, for demo recordings.
-	func inject(text: String, isInstant: Bool = false) {
-		if state == .typing { closeTyping() }
-		if isInstant {
-			// Scripted tests: no typing animation, so requests can land milliseconds apart.
+	#if BOL_DEV_HOOKS
+		/// Play a typed request as if it had been dictated, for demo recordings.
+		func inject(text: String, isInstant: Bool = false) {
+			if state == .typing { closeTyping() }
+			if isInstant {
+				// Scripted tests: no typing animation, so requests can land milliseconds apart.
+				stopSpeaking()
+				handleUtterance(text: text, mode: .manual)
+				return
+			}
 			stopSpeaking()
-			handleUtterance(text: text, mode: .manual)
-			return
-		}
-		stopSpeaking()
-		hud.listening()
-		let words = text.split(separator: " ").map(String.init)
-		for i in words.indices {
-			DispatchQueue.main.asyncAfter(deadline: .now() + 0.7 + Double(i) * 0.16) { [weak self] in
-				self?.hud.transcript(text: words[0...i].joined(separator: " "))
+			hud.listening()
+			let words = text.split(separator: " ").map(String.init)
+			for i in words.indices {
+				DispatchQueue.main.asyncAfter(deadline: .now() + 0.7 + Double(i) * 0.16) { [weak self] in
+					self?.hud.transcript(text: words[0...i].joined(separator: " "))
+				}
+			}
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.7 + Double(words.count) * 0.16 + 0.6) { [weak self] in
+				self?.handleUtterance(text: text, mode: .manual)
 			}
 		}
-		DispatchQueue.main.asyncAfter(deadline: .now() + 0.7 + Double(words.count) * 0.16 + 0.6) { [weak self] in
-			self?.handleUtterance(text: text, mode: .manual)
-		}
-	}
+	#endif
 
 	// MARK: State helpers
 

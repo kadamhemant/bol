@@ -55,8 +55,11 @@ final class ApprovalCards {
 		panel.orderOut(nil)
 	}
 
-	/// Dev-only: cards are left out of every capture, so checking how they look needs this.
-	func allowCapture() { panel.sharingType = .readOnly }
+	#if BOL_DEV_HOOKS
+		/// Cards are left out of every capture, so checking how they look needs this.
+		func allowCapture() { panel.sharingType = .readOnly }
+		func edit() { setEditing(true) }
+	#endif
 
 	private func cardChanged() {
 		if !model.isEditing { panel.giveKeyboardBack() }
@@ -74,7 +77,6 @@ final class ApprovalCards {
 	}
 
 	func no() { answer(isApproved: false) }
-	func edit() { setEditing(true) }
 
 	private func answer(isApproved: Bool) {
 		guard let card = model.current else { return }

@@ -38,7 +38,8 @@ APP="$ROOT/build/Bol.app"
 WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
-BOL_UNIVERSAL=1 BOL_VERSION="$VERSION" BOL_BUILD="$BUILD" ./build.sh
+# Never with the developer hooks, even if this shell has them set.
+BOL_DEV_HOOKS=0 BOL_UNIVERSAL=1 BOL_VERSION="$VERSION" BOL_BUILD="$BUILD" ./build.sh
 
 echo "→ Notarizing Bol.app"
 ditto -c -k --keepParent "$APP" "$WORK/Bol.zip"

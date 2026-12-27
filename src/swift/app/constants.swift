@@ -41,12 +41,15 @@ enum Constants {
 
 	// MARK: Defaults keys and Info.plist keys
 
-	/// Dev-only hooks (demo recordings, HUD previews): `defaults write <bundle id> BolDevHooks -bool true`.
-	static let devHooksDefaultsKey = "BolDevHooks"
-	static let sayNotification = Notification.Name("com.agentbol.bol.say")
-	static let previewHUDNotification = Notification.Name("com.agentbol.bol.previewHUD")
-	/// Dev-only: run a menu action by name (stop, newConversation, sendToBackground, stopBackground, state, permissions…).
-	static let actionNotification = Notification.Name("com.agentbol.bol.action")
+	#if BOL_DEV_HOOKS
+		/// Hooks for demo recordings and tests, on with `defaults write <bundle id> BolDevHooks -bool true`. They can speak
+		/// for the user, so only a build made with BOL_DEV_HOOKS=1 has them (see build.sh).
+		static let devHooksDefaultsKey = "BolDevHooks"
+		static let sayNotification = Notification.Name("com.agentbol.bol.say")
+		static let previewHUDNotification = Notification.Name("com.agentbol.bol.previewHUD")
+		/// Run a menu action by name (stop, newConversation, sendToBackground, stopBackground, state, permissions…).
+		static let actionNotification = Notification.Name("com.agentbol.bol.action")
+	#endif
 
 	// MARK: Audio
 

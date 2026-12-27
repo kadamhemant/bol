@@ -1202,37 +1202,39 @@ final class HUD {
 		hide(after: hideAfter)
 	}
 
-	/// Dev-only (defaults BolDevHooks, `com.agentbol.bol.previewHUD`): show the bar in `phase` with `text`
-	/// for `seconds`, then hide it. For visual checks only: no brain call, no speech, no mic.
-	func preview(
-		phase: HUDPhase, text: String, context: String = "", step: String = "", status: String? = nil,
-		seconds: TimeInterval
-	) {
-		switch phase {
-		case .listening:
-			listening()
-			if !text.isEmpty { transcript(text: text) }
-		case .typing: typing()
-		case .followUp: followUp(previousReply: text, seconds: seconds)
-		case .dictating:
-			dictating(app: context.isEmpty ? nil : context, isLocked: false)
-			if !text.isEmpty { transcript(text: text) }
-		case .transcribing: transcribing()
-		case .thinking:
-			thinking(prompt: text)
-			if !step.isEmpty { activity(tool: "", summary: step) }
-		case .looking:
-			thinking(prompt: text)
-			looking(reason: step)
-		case .speaking: speaking(reply: text, prompt: context)
-		case .replied: replied(reply: text, prompt: context, hideAfter: seconds)
-		case .notice: notice(title: status ?? "Notice", detail: text, hideAfter: seconds)
-		case .error: error(title: status ?? "Something went wrong", detail: text, hideAfter: seconds)
-		case .dropZone: set(phase: .dropZone, status: "Bol", text: "", context: "")
+	#if BOL_DEV_HOOKS
+		/// Show the bar in `phase` with `text`
+		/// for `seconds`, then hide it. For visual checks only: no brain call, no speech, no mic.
+		func preview(
+			phase: HUDPhase, text: String, context: String = "", step: String = "", status: String? = nil,
+			seconds: TimeInterval
+		) {
+			switch phase {
+			case .listening:
+				listening()
+				if !text.isEmpty { transcript(text: text) }
+			case .typing: typing()
+			case .followUp: followUp(previousReply: text, seconds: seconds)
+			case .dictating:
+				dictating(app: context.isEmpty ? nil : context, isLocked: false)
+				if !text.isEmpty { transcript(text: text) }
+			case .transcribing: transcribing()
+			case .thinking:
+				thinking(prompt: text)
+				if !step.isEmpty { activity(tool: "", summary: step) }
+			case .looking:
+				thinking(prompt: text)
+				looking(reason: step)
+			case .speaking: speaking(reply: text, prompt: context)
+			case .replied: replied(reply: text, prompt: context, hideAfter: seconds)
+			case .notice: notice(title: status ?? "Notice", detail: text, hideAfter: seconds)
+			case .error: error(title: status ?? "Something went wrong", detail: text, hideAfter: seconds)
+			case .dropZone: set(phase: .dropZone, status: "Bol", text: "", context: "")
+			}
+			if let status { model.status = status }
+			hide(after: seconds)
 		}
-		if let status { model.status = status }
-		hide(after: seconds)
-	}
+	#endif
 
 	// MARK: Show / hide
 

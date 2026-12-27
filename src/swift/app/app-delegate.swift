@@ -128,7 +128,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			controller?.hud.notice(title: title, detail: detail, icon: "arrow.down.circle", hideAfter: 4)
 		}
 		updates.start()
-		if UserDefaults.standard.bool(forKey: Constants.devHooksDefaultsKey) { installDevHooks(controller: controller) }
+		#if BOL_DEV_HOOKS
+			if UserDefaults.standard.bool(forKey: Constants.devHooksDefaultsKey) {
+				installDevHooks(controller: controller)
+			}
+		#endif
 		if config.hasCompletedOnboarding, config.hasAcceptedCurrentTerms {
 			startAssistantIfReady()
 		} else {
@@ -260,65 +264,69 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		if let menu = session.statusItem.menu, menu.highlightedItem != nil || isMenuOpen { rebuild(menu: menu) }
 	}
 
-	/// Dev-only (defaults BolDevHooks): demo recordings and visual checks of the voice bar.
-	private func installDevHooks(controller: Controller) {
-		let center = DistributedNotificationCenter.default()
-		center.addObserver(forName: Constants.sayNotification, object: nil, queue: .main) { [weak controller] note in
-			guard let text = note.userInfo?["text"] as? String else { return }
-			if note.userInfo?["typed"] != nil {
-				controller?.submit(text: text)
-				return
+	#if BOL_DEV_HOOKS
+		/// Demo recordings and visual checks of the voice bar (see `Constants.devHooksDefaultsKey`).
+		private func installDevHooks(controller: Controller) {
+			let center = DistributedNotificationCenter.default()
+			center.addObserver(forName: Constants.sayNotification, object: nil, queue: .main) {
+				[weak controller] note in
+				guard let text = note.userInfo?["text"] as? String else { return }
+				if note.userInfo?["typed"] != nil {
+					controller?.submit(text: text)
+					return
+				}
+				controller?.inject(text: text, isInstant: note.userInfo?["instant"] as? Bool ?? false)
 			}
-			controller?.inject(text: text, isInstant: note.userInfo?["instant"] as? Bool ?? false)
-		}
-		// Scripted tests drive the menu actions and read the state from the log, no clicking needed.
-		center.addObserver(forName: Constants.actionNotification, object: nil, queue: .main) {
-			[weak self, weak controller] note in
-			guard let self, let controller else { return }
-			switch note.userInfo?["action"] as? String {
-			case "stop": controller.stopEverything()
-			case "newConversation": controller.newConversation()
-			case "sendToBackground": controller.sendToBackground()
-			case "type": controller.typeNow()
-			case "menu":  // up for a few seconds, for a screenshot
-				let menu = self.session?.statusItem.menu
-				let timer = Timer(timeInterval: 4, repeats: false) { _ in menu?.cancelTracking() }
-				RunLoop.main.add(timer, forMode: .common)
-				self.session?.statusItem.button?.performClick(nil)
-			case "captureCards": controller.approvals.allowCapture()
-			case "showCards": controller.approvals.show()
-			case "editCard": controller.approvals.edit()
-			case "cardNo": controller.approvals.no()  // there's none for Yes: only a real click is one
-			case "stopBackground": controller.stopTasks()
-			case "state": Log.info(message: "dev state: \(controller.debugDescription)")
-			case "requestAccessibility": MacPermission.accessibility.request()
-			case "requestScreenRecording": MacPermission.screenRecording.request()
-			case "requestSystemAudio": MacPermission.systemAudio.request()
-			case "permissions":
-				let granted = MacPermission.allCases.filter(\.isGranted).map(\.rawValue).joined(separator: ", ")
-				Log.info(message: "dev permissions granted: \(granted)")
-			default: Log.info(message: "dev: unknown action \(note.userInfo ?? [:])")
+			// Scripted tests drive the menu actions and read the state from the log, no clicking needed.
+			center.addObserver(forName: Constants.actionNotification, object: nil, queue: .main) {
+				[weak self, weak controller] note in
+				guard let self, let controller else { return }
+				switch note.userInfo?["action"] as? String {
+				case "stop": controller.stopEverything()
+				case "newConversation": controller.newConversation()
+				case "sendToBackground": controller.sendToBackground()
+				case "type": controller.typeNow()
+				case "menu":  // up for a few seconds, for a screenshot
+					let menu = self.session?.statusItem.menu
+					let timer = Timer(timeInterval: 4, repeats: false) { _ in menu?.cancelTracking() }
+					RunLoop.main.add(timer, forMode: .common)
+					self.session?.statusItem.button?.performClick(nil)
+				case "captureCards": controller.approvals.allowCapture()
+				case "showCards": controller.approvals.show()
+				case "editCard": controller.approvals.edit()
+				case "cardNo": controller.approvals.no()  // there's none for Yes: only a real click is one
+				case "stopBackground": controller.stopTasks()
+				case "state": Log.info(message: "dev state: \(controller.debugDescription)")
+				case "requestAccessibility": MacPermission.accessibility.request()
+				case "requestScreenRecording": MacPermission.screenRecording.request()
+				case "requestSystemAudio": MacPermission.systemAudio.request()
+				case "permissions":
+					let granted = MacPermission.allCases.filter(\.isGranted).map(\.rawValue).joined(separator: ", ")
+					Log.info(message: "dev permissions granted: \(granted)")
+				default: Log.info(message: "dev: unknown action \(note.userInfo ?? [:])")
+				}
+			}
+			// Show the voice bar in a phase for a few seconds: {phase, text, seconds[, context, activity, status]}.
+			center.addObserver(forName: Constants.previewHUDNotification, object: nil, queue: .main) {
+				[weak controller] note in
+				guard let controller else { return }
+				switch controller.state {
+				case .idle, .starting: break
+				case .listening, .typing, .thinking, .speaking: return  // never clobber a real session
+				}
+				let info = note.userInfo ?? [:]
+				let seconds =
+					(info["seconds"] as? NSNumber)?.doubleValue ?? Double(info["seconds"] as? String ?? "") ?? 4
+				controller.hud.preview(
+					phase: (info["phase"] as? String).flatMap(HUDPhase.init(rawValue:)) ?? .listening,
+					text: info["text"] as? String ?? "",
+					context: info["context"] as? String ?? "",
+					step: info["activity"] as? String ?? "",
+					status: (info["status"] as? String).flatMap { $0.isEmpty ? nil : $0 },
+					seconds: max(0.5, min(seconds, 60)))
 			}
 		}
-		// Show the voice bar in a phase for a few seconds: {phase, text, seconds[, context, activity, status]}.
-		center.addObserver(forName: Constants.previewHUDNotification, object: nil, queue: .main) {
-			[weak controller] note in
-			guard let controller else { return }
-			switch controller.state {
-			case .idle, .starting: break
-			case .listening, .typing, .thinking, .speaking: return  // never clobber a real session
-			}
-			let info = note.userInfo ?? [:]
-			let seconds = (info["seconds"] as? NSNumber)?.doubleValue ?? Double(info["seconds"] as? String ?? "") ?? 4
-			controller.hud.preview(
-				phase: (info["phase"] as? String).flatMap(HUDPhase.init(rawValue:)) ?? .listening,
-				text: info["text"] as? String ?? "",
-				context: info["context"] as? String ?? "",
-				step: info["activity"] as? String ?? "",
-				status: (info["status"] as? String).flatMap { $0.isEmpty ? nil : $0 },
-				seconds: max(0.5, min(seconds, 60)))
-		}
-	}
+	#endif
 
 	// MARK: Menu
 
