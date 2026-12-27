@@ -25,6 +25,8 @@ struct Config: Codable, Equatable {
 	var progressCheckInSeconds = 60.0
 	/// Mac notifications when a task finishes, fails or needs you.
 	var notifications = NotificationMode.whenMissed
+	/// Routines wait from this much of the Claude plan on, in percent.
+	var routinePlanLimit = 80.0
 	/// What other apps' sound does while Bol listens or speaks.
 	var otherAudio = OtherAudioBehavior.lower
 	/// What `lower` takes other apps down to: a share of their volume.

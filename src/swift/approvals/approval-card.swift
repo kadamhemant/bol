@@ -7,8 +7,17 @@ import SwiftUI
 /// No key ever means Yes, and only a real click does (see `HandInput`): Bol itself can press buttons on this Mac.
 final class ApprovalCards {
 	let model = ApprovalsModel()
-	/// Your answer, with the wording you changed.
-	var onAnswer: (_ card: Approval, _ isApproved: Bool, _ edits: [String: String]) -> Void = { _, _, _ in }
+	struct Answer {
+		let isApproved: Bool
+		/// The wording you changed, by field key.
+		var edits: [String: String] = [:]
+		/// The routine that asks needn't ask for this again.
+		var isAlways = false
+	}
+
+	var onAnswer: (_ card: Approval, _ answer: Answer) -> Void = { _, _ in }
+	/// A routine asks: saying yes doesn't count for those, only this card does.
+	var isFromRoutine: (_ card: Approval) -> Bool = { _ in false }
 	private let panel = CardPanel()
 	private static let margin: CGFloat = 14
 
@@ -16,6 +25,7 @@ final class ApprovalCards {
 		let view = ApprovalCardView(
 			model: model,
 			onYes: { [weak self] in self?.yes() },
+			onAlways: { [weak self] in self?.yes(isAlways: true) },
 			onNo: { [weak self] in self?.no() },
 			onLater: { [weak self] in self?.hide() },
 			onEditing: { [weak self] isEditing in self?.setEditing(isEditing) },
@@ -66,24 +76,26 @@ final class ApprovalCards {
 		if model.cards.isEmpty { panel.orderOut(nil) }
 	}
 
-	private func yes() {
+	private func yes(isAlways: Bool = false) {
 		guard model.isSettled() else { return }  // it only just appeared under the pointer
 		guard HandInput.isByHand(.leftMouseUp, in: panel) else {
 			Log.info(message: "approvals: ignored a press on Yes that wasn't made by hand")
-			model.hint = "Click Yes with your own mouse or trackpad, or say “yes”."
+			model.hint =
+				isAlways || model.current.map(isFromRoutine) == true
+				? "Only a click with your own mouse or trackpad counts."
+				: "Click Yes with your own mouse or trackpad, or say “yes”."
 			return
 		}
-		answer(isApproved: true)
+		answer(Answer(isApproved: true, edits: model.changes, isAlways: isAlways))
 	}
 
-	func no() { answer(isApproved: false) }
+	func no() { answer(Answer(isApproved: false)) }
 
-	private func answer(isApproved: Bool) {
+	private func answer(_ answer: Answer) {
 		guard let card = model.current else { return }
-		let edits = isApproved ? model.changes : [:]
 		setEditing(false)
 		remove(id: card.id)
-		onAnswer(card, isApproved, edits)
+		onAnswer(card, answer)
 	}
 
 	/// The card takes the keyboard only while you change its wording, and gives it back to your app after.
@@ -159,6 +171,7 @@ private final class FirstClickHostingView<Content: View>: NSHostingView<Content>
 struct ApprovalCardView: View {
 	@ObservedObject var model: ApprovalsModel
 	var onYes: () -> Void = {}
+	var onAlways: () -> Void = {}
 	var onNo: () -> Void = {}
 	var onLater: () -> Void = {}
 	var onEditing: (Bool) -> Void = { _ in }
@@ -296,6 +309,15 @@ struct ApprovalCardView: View {
 			if let hint = model.hint {
 				Text(hint).font(.system(size: 11.5)).foregroundStyle(.orange)
 					.fixedSize(horizontal: false, vertical: true)
+			}
+			if let always = card.always, !model.isEditing {
+				VStack(alignment: .leading, spacing: 5) {
+					Button("Always Allow in This Routine", action: onAlways).buttonStyle(CardButtonStyle(kind: .plain))
+					Text("Yes now, and no card next time for: \(always)")
+						.font(.system(size: 11)).foregroundStyle(.white.opacity(0.5))
+						.lineLimit(4).fixedSize(horizontal: false, vertical: true)
+				}
+				.padding(.bottom, 4)
 			}
 			HStack(spacing: 8) {
 				if model.isEditing {

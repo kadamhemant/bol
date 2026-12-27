@@ -35,5 +35,7 @@ struct RunningTask: Equatable, Identifiable {
 	let job: String
 	let name: String
 	var steps: TaskSteps?
+	/// A routine's run: nobody asked for it just now, so it keeps to itself until it's done.
+	var isRoutine = false
 	var id: String { job }
 }

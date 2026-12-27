@@ -30,7 +30,7 @@ import Testing
 		let bridge = BrainBridge(config: Config())
 		var steps: [TaskSteps?] = []
 		bridge.onEvent = { event in
-			if case .task(_, _, _, let plan) = event { steps.append(plan) }
+			if case .task(_, _, _, let plan, _) = event { steps.append(plan) }
 		}
 		let lines = [
 			#"{"type":"task","job":"t1","name":"Goa","status":"running","sessionId":null}"#,

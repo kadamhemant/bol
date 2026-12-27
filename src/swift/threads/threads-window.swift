@@ -25,6 +25,7 @@ struct ThreadsActions {
 /// Bol's main window: every conversation and background task, read-only, with Talk and Settings at hand.
 struct ThreadsView: View {
 	@ObservedObject var store: ThreadStore
+	@ObservedObject var routines: RoutinesModel
 	@ObservedObject private var shortcuts = ShortcutState.shared
 	var actions = ThreadsActions()
 	@FocusState private var isSearchFocused: Bool
@@ -48,8 +49,11 @@ struct ThreadsView: View {
 			Button("") { store.selectAdjacent(offset: -1) }.keyboardShortcut(.upArrow, modifiers: .command)
 			Button("") { store.selectAdjacent(offset: 1) }.keyboardShortcut(.downArrow, modifiers: .command)
 			Button("") { isSearchFocused = true }.keyboardShortcut("f", modifiers: .command)
-			Button("") { if let thread = store.selected { confirmDelete(thread: thread) } }
-				.keyboardShortcut(.delete, modifiers: .command)
+			Button("") {
+				// With a routine open, the selected thread isn't the thing on screen.
+				if store.openRoutineId == nil, let thread = store.selected { confirmDelete(thread: thread) }
+			}
+			.keyboardShortcut(.delete, modifiers: .command)
 		}
 		.buttonStyle(.plain)
 		.opacity(0)
@@ -87,19 +91,17 @@ struct ThreadsView: View {
 			ScrollView {
 				// Not lazy: a lazy stack stops redrawing a thread's rows once it moves to another section.
 				VStack(alignment: .leading, spacing: 1) {
+					routineRows
 					ForEach(sections, id: \.0) { section, threads in
-						Text(section.title.uppercased())
-							.font(.system(size: 10, weight: .semibold)).tracking(0.5)
-							.foregroundStyle(.tertiary)
-							.padding(.horizontal, 10)
-							.padding(.top, 12)
-							.padding(.bottom, 4)
+						sectionTitle(section.title)
 						ForEach(threads) { thread in
 							let isSelected = thread.id == store.selectedId
 							ThreadRow(
-								thread: thread, isSelected: isSelected && store.openTaskId == nil,
+								thread: thread,
+								isSelected: isSelected && store.openTaskId == nil && store.openRoutineId == nil,
 								isCurrent: thread.id == store.currentId, now: store.now
 							) {
+								store.openRoutineId = nil
 								store.openTaskId = nil
 								store.selectedId = thread.id
 							}
@@ -127,6 +129,29 @@ struct ThreadsView: View {
 		.background(Color.black.opacity(0.12))
 	}
 
+	private func sectionTitle(_ title: String) -> some View {
+		Text(title.uppercased())
+			.font(.system(size: 10, weight: .semibold)).tracking(0.5)
+			.foregroundStyle(.tertiary)
+			.padding(.horizontal, 10)
+			.padding(.top, 12)
+			.padding(.bottom, 4)
+	}
+
+	/// Above the threads, once there are any; a search looks through them by name too.
+	@ViewBuilder private var routineRows: some View {
+		let query = store.query.trimmingCharacters(in: .whitespacesAndNewlines)
+		let shown = routines.routines.filter { query.isEmpty || $0.name.localizedCaseInsensitiveContains(query) }
+		if !shown.isEmpty {
+			sectionTitle("Routines")
+			ForEach(shown) { routine in
+				RoutineSidebarRow(routine: routine, isSelected: routine.id == store.openRoutineId) {
+					store.openRoutineId = routine.id
+				}
+			}
+		}
+	}
+
 	@ViewBuilder private func searchStatus(isEmpty: Bool) -> some View {
 		let isSearching = !store.query.trimmingCharacters(in: .whitespaces).isEmpty
 		if isSearching, store.isSearchingContent {
@@ -148,7 +173,13 @@ struct ThreadsView: View {
 	// MARK: Detail
 
 	@ViewBuilder private var detail: some View {
-		if let task = store.openTask {
+		if let routine = routines.routine(id: store.openRoutineId) {
+			RoutineDetail(
+				routine: routine, isPlanPaused: routines.isPlanPaused,
+				runs: Array(store.runs(routineId: routine.id).prefix(20)), now: store.now,
+				act: { action, key in routines.act(id: routine.id, action: action, key: key) },
+				open: { run in store.show(task: run) })
+		} else if let task = store.openTask {
 			taskDetail(task: task)
 		} else if let thread = store.selected {
 			VStack(spacing: 0) {
@@ -201,21 +232,23 @@ struct ThreadsView: View {
 	private func taskDetail(task: TaskSummary) -> some View {
 		let isLive = task.isLive(now: store.now)
 		let thread = store.threads.first { $0.id == task.threadId }
+		let routine = routines.routine(id: task.routineId)
 		return VStack(spacing: 0) {
 			VStack(alignment: .leading, spacing: 8) {
 				Button {
 					store.openTaskId = nil
+					store.openRoutineId = routine?.id
 				} label: {
 					HStack(spacing: 4) {
 						Image(systemName: "chevron.left").font(.system(size: 9.5, weight: .semibold))
-						Text(thread?.title ?? "Back to the thread").lineLimit(1)
+						Text(routine?.name ?? thread?.title ?? "Back to the thread").lineLimit(1)
 					}
 					.font(.system(size: 11.5, weight: .medium))
 					.foregroundStyle(.secondary)
 					.contentShape(Rectangle())
 				}
 				.buttonStyle(.plain)
-				.help("Back to the thread (Esc)")
+				.help(routine == nil ? "Back to the thread (Esc)" : "Back to the routine (Esc)")
 				.keyboardShortcut(.cancelAction)
 				HStack(spacing: 10) {
 					Image(systemName: "square.stack.3d.up").font(.system(size: 14, weight: .medium))
@@ -232,8 +265,10 @@ struct ThreadsView: View {
 					}
 					.font(UI.caption).foregroundStyle(.secondary)
 				}
-				Text("Task · started \(Format.dateTime(date: task.startedAt))")
-					.font(UI.caption).foregroundStyle(.secondary)
+				Text(
+					"\(task.routineId == nil ? "Task" : "Routine’s run") · started \(Format.dateTime(date: task.startedAt))"
+				)
+				.font(UI.caption).foregroundStyle(.secondary)
 			}
 			.padding(.horizontal, 24)
 			.padding(.top, 12)
@@ -505,21 +540,24 @@ private struct LiveDot: View {
 
 final class ThreadsWindowController: NSObject, NSWindowDelegate {
 	private let store: ThreadStore
+	private let routines: RoutinesModel
 	private let actions: ThreadsActions
 	private var window: NSWindow?
 
-	@MainActor init(actions: ThreadsActions) {
+	@MainActor init(routines: RoutinesModel, actions: ThreadsActions) {
+		self.routines = routines
 		store = ThreadStore()
 		store.runningTasks = actions.runningTasks
 		self.actions = actions
 		super.init()
 	}
 
-	/// `taskId`: opens on this task.
-	@MainActor func show(taskId: String? = nil) {
+	/// `taskId`, `routineId`: opens on this task or routine.
+	@MainActor func show(taskId: String? = nil, routineId: String? = nil) {
 		if window == nil {
 			let w = NSWindow(
-				contentViewController: NSHostingController(rootView: ThreadsView(store: store, actions: actions)))
+				contentViewController: NSHostingController(
+					rootView: ThreadsView(store: store, routines: routines, actions: actions)))
 			w.title = "Bol"
 			w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
 			w.titlebarAppearsTransparent = true
@@ -535,6 +573,7 @@ final class ThreadsWindowController: NSObject, NSWindowDelegate {
 		}
 		store.start()
 		if let taskId { store.show(taskId: taskId) }
+		if let routineId { store.openRoutineId = routineId }
 		if let window { AppPresence.show(window: window) }
 	}
 

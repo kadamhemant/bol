@@ -381,8 +381,9 @@ class Conversation {
 				pathToClaudeCodeExecutable: CLAUDE_BINARY,
 				systemPrompt: { type: 'preset', preset: 'claude_code', append },
 				resume,
-				// Bol's routines are the only scheduler: Claude Code's own would run unwatched, without their limits.
-				disallowedTools: ['CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'],
+				// Bol's routines are the only scheduler: Claude Code's own, here or in the cloud (RemoteTrigger), would
+				// run unwatched, without their limits.
+				disallowedTools: ['CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup', 'RemoteTrigger'],
 				// The user's Claude Code skills, by name or when a request fits one.
 				skills: 'all',
 				onElicitation: answerElicitation,

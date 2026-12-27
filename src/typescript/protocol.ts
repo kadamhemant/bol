@@ -30,7 +30,7 @@
 //                      conversation; `always` says what "Always allow in this routine" covers, null if not offered
 //                    | {type:"approvalDone", id}: it was answered, withdrawn, or waited too long
 //                    | {type:"routines", isPlanPaused, routines: [{id, name, instructions, schedule, isEnabled, isQuiet,
-//                      nextAt, pausedBecause, last: {at, status, text, job}, allowed: [{key, label}]}]}: all of them, after
+//                      isOver, nextAt, pausedBecause, last: {at, status, text, job}, allowed: [{key, label}]}]}: all of them, after
 //                      `ready` and whenever something about one changes
 //                    | {type:"routineNotice", id, title, text}: something about routines the user should know; `id` is
 //                      null when it's about several

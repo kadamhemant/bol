@@ -70,6 +70,18 @@ enum Format {
 		return formatter.string(from: date)
 	}
 
+	/// When something is next, as briefly: "08:00" today, "Fri 08:00" this week, then the date.
+	static func upcoming(date: Date, now: Date) -> String {
+		let formatter = DateFormatter()
+		if Calendar.current.isDate(date, inSameDayAs: now) {
+			formatter.timeStyle = .short
+		} else {
+			let isSoon = date.timeIntervalSince(now) < 6 * 86_400
+			formatter.setLocalizedDateFormatFromTemplate(isSoon ? "EEEjmm" : "MMMd")
+		}
+		return formatter.string(from: date)
+	}
+
 	/// How long a turn took: "42s", "3m 12s", "1h 4m".
 	static func duration(seconds: TimeInterval) -> String {
 		let total = Int(seconds.rounded())

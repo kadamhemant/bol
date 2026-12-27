@@ -45,6 +45,8 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 		case task(job: String)
 		/// A card waits for a yes; `job` is the task that asks.
 		case approval(id: String, job: String?)
+		/// Something about a routine, or about all of them.
+		case routine(id: String?)
 
 		private static let idKey = "id"
 		private static let jobKey = "job"
@@ -54,6 +56,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 			case .update: return "update"
 			case .task: return "task"
 			case .approval: return "approval"
+			case .routine: return "routine"
 			}
 		}
 
@@ -63,6 +66,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 			case .update(let build): return "update-\(build)"
 			case .task(let job): return "task-\(job)"
 			case .approval(let id, _): return "approval-\(id)"
+			case .routine(let id): return "routine-\(id ?? "all")"
 			}
 		}
 
@@ -72,6 +76,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 			case .task(let job): return [Self.idKey: job]
 			case .approval(let id, let job):
 				return [Self.idKey: id].merging(job.map { [Self.jobKey: $0] } ?? [:]) { $1 }
+			case .routine(let id): return id.map { [Self.idKey: $0] } ?? [:]
 			}
 		}
 
@@ -86,6 +91,7 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
 			case "approval":
 				guard let id else { return nil }
 				self = .approval(id: id, job: userInfo[Self.jobKey] as? String)
+			case "routine": self = .routine(id: id)
 			default: return nil
 			}
 		}

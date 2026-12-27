@@ -20,7 +20,7 @@ private func card(_ id: String, job: String? = nil, body: String = "Running late
 		var events: [BrainBridge.Event] = []
 		brain.onEvent = { events.append($0) }
 		let lines = [
-			#"{"type":"approval","id":"a1","job":"t1","name":"emailing","title":"Gmail: send message","reason":"It sends something","question":"Send it?","isDescribed":false,"fields":[{"key":"to","label":"To","value":"sam@example.com","isEditable":false},{"key":"body","label":"Body","value":"Line 1\nLine 2","isEditable":true}]}"#,
+			#"{"type":"approval","id":"a1","job":"t1","name":"emailing","title":"Gmail: send message","reason":"It sends something","question":"Send it?","isDescribed":false,"always":"Send with Gmail to sam@example.com","fields":[{"key":"to","label":"To","value":"sam@example.com","isEditable":false},{"key":"body","label":"Body","value":"Line 1\nLine 2","isEditable":true}]}"#,
 			#"{"type":"approval","id":"a2","title":"Order the lamp","reason":"Bol's description","question":"Order it?","isDescribed":true,"fields":[]}"#,
 			#"{"type":"approvalDone","id":"a1"}"#,
 		]
@@ -41,6 +41,7 @@ private func card(_ id: String, job: String? = nil, body: String = "Running late
 			return
 		}
 		#expect(second.job == nil && second.name == nil && second.isDescribed)
+		#expect(first.always == "Send with Gmail to sam@example.com" && second.always == nil)
 		#expect(done == "a1")
 	}
 
@@ -144,6 +145,7 @@ private func card(_ id: String, job: String? = nil, body: String = "Running late
 	@Test func aClickFindsItsWayBack() {
 		let kinds: [Notifications.Kind] = [
 			.update(build: 42), .task(job: "t1"), .approval(id: "a1", job: "t1"), .approval(id: "a2", job: nil),
+			.routine(id: "r1"), .routine(id: nil),
 		]
 		for kind in kinds { #expect(Notifications.Kind(category: kind.category, userInfo: kind.userInfo) == kind) }
 		#expect(Set(kinds.map(\.identifier)).count == kinds.count)

@@ -120,6 +120,7 @@ final class Controller {
 	let ducker = AudioDucker()
 	let dictationKeys = DictationKeyMonitor()
 	let dictations = DictationHistory()
+	let routines = RoutinesModel(fetch: PlanUsage.fetch)
 
 	/// Fired on every state or activity change (menu bar icon + menu).
 	var onStateChange: (() -> Void)?
@@ -282,8 +283,15 @@ final class Controller {
 		hud.model.onDrop = { [weak self] urls in self?.attach(files: urls) }
 		hud.model.onSubmit = { [weak self] text in self?.submitTyped(text: text) }
 		hud.onTypingLeft = { [weak self] in self?.closeTyping() }
-		approvals.onAnswer = { [weak self] card, isApproved, edits in
-			self?.answer(card: card, isApproved: isApproved, edits: edits)
+		approvals.onAnswer = { [weak self] card, answer in self?.answer(card: card, answer: answer) }
+		approvals.isFromRoutine = { [weak self] card in
+			card.job != nil && self?.routines.routines.contains { $0.last?.job == card.job } == true
+		}
+		routines.model = { [weak self] in self?.config.claudeModel ?? .opus }
+		routines.onAct = { [weak self] id, action, key in self?.brain.act(routine: id, action: action, key: key) }
+		routines.onPlanUsed = { [weak self] percent in
+			guard let self else { return }
+			self.brain.tell(planUsed: percent, limit: self.config.routinePlanLimit)
 		}
 		// The voice bar would cover what's under it, and invite clicks on itself.
 		computer.onCapturing = { [weak self] isCapturing in self?.hud.setHiddenFromCapture(isHidden: isCapturing) }
@@ -469,8 +477,12 @@ final class Controller {
 	}
 
 	/// Yes or No on a card. Whoever asked carries on from there; the conversation's answer is a request of its own.
-	func answer(card: Approval, isApproved: Bool, edits: [String: String]) {
-		Log.info(message: "card: \(isApproved ? "yes" : "no")\(edits.isEmpty ? "" : ", with changes")")
+	func answer(card: Approval, answer: ApprovalCards.Answer) {
+		let isApproved = answer.isApproved
+		Log.info(
+			message:
+				"card: \(answer.isAlways ? "always" : isApproved ? "yes" : "no")\(answer.edits.isEmpty ? "" : ", with changes")"
+		)
 		stopAsking(about: card)
 		Notifications.shared.withdraw(kind: .approval(id: card.id, job: card.job))
 		var seq: Int?
@@ -481,10 +493,11 @@ final class Controller {
 		}
 		if state == .idle {
 			hud.notice(
-				title: isApproved ? "Yes" : "No", detail: card.title, icon: isApproved ? "checkmark" : "xmark",
+				title: answer.isAlways ? "Always allowed" : isApproved ? "Yes" : "No", detail: card.title,
+				icon: isApproved ? "checkmark" : "xmark",
 				hideAfter: 1.4)
 		}
-		if !brain.answer(approval: card.id, isApproved: isApproved, edits: edits, seq: seq) {
+		if !brain.answer(approval: card.id, answer: answer, seq: seq) {
 			if let seq { handleBrain(event: .interrupted(seq: seq)) }
 			approvals.add(card: card)
 			if state != .typing { hud.error(title: "Couldn't answer", detail: "Try again in a moment.") }
@@ -605,7 +618,9 @@ final class Controller {
 
 	func reloadConfig(config newConfig: Config) {
 		let wasSilent = config.isSilentMode
+		let isPlanLimitChanged = config.routinePlanLimit != newConfig.routinePlanLimit
 		config = newConfig
+		if isPlanLimitChanged { routines.limitChanged() }
 		hud.model.isSilent = newConfig.isSilentMode
 		if brain.update(config: newConfig) { onBrainState?(.restarting) }
 		if wasSilent != newConfig.isSilentMode { silentModeChanged() }
@@ -1034,6 +1049,7 @@ final class Controller {
 		switch event {
 		case .ready:
 			stops.resetSelections(keepingLast: brain.pendingTaskStops)
+			routines.brainIsReady()
 			onBrainState?(.ready)
 		case .tool(let name, _, let job?):
 			progress.note(tool: name, id: job)  // said now and then, not shown: tasks stay out of the way
@@ -1056,9 +1072,11 @@ final class Controller {
 			showDeferredBackground()
 		case .result(let text, let isError, let job?, _, _, _):
 			// It stays listed until the brain says it's done (a follow-up may be queued).
-			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
+			guard let task = tasks.first(where: { $0.job == job }) else { return }  // stopped
+			let name = task.name
 			Log.info(message: "task reply\(isError ? " (error)" : "") [\(job)]: \(Log.size(of: text))")
-			let isQuiet = quietJobs.contains(job)
+			// A routine's result isn't read out to a locked Mac: whoever is near it may not be you.
+			let isQuiet = quietJobs.contains(job) || (task.isRoutine && Notifications.isAway)
 			// Its question, when it has one, was notified with its card.
 			if !approvals.model.cards.contains(where: { $0.job == job }) {
 				notify(
@@ -1104,20 +1122,28 @@ final class Controller {
 			if state == .idle, status == "connected" {
 				hud.notice(title: "\(name) is connected", icon: "checkmark", hideAfter: 2)
 			}
-		case .task(let job, let name, let status, let steps):
+		case .routines(let list, let isPlanPaused):
+			routines.update(routines: list, isPlanPaused: isPlanPaused)
+		case .routineNotice(let id, let title, let text):
+			Log.info(message: "routine notice\(id.map { " [\($0)]" } ?? ""): \(Log.size(of: text))")
+			notify(kind: .routine(id: id), title: title, body: text, isShownOnly: false)
+			deliver(
+				background: .result(prompt: title, text: text, isError: false, jobs: [], isTask: true, isQuiet: true))
+		case .task(let job, let name, let status, let steps, let isRoutine):
 			switch status {
 			case .running:
 				guard !stops.contains(job: job) else { return }
-				follow(id: job, name: name)
+				// Nobody is waiting for a routine: it speaks up when it's done, not on the way.
+				if !isRoutine { follow(id: job, name: name) }
 				progress.note(steps: steps, id: job)
 				guard let index = tasks.firstIndex(where: { $0.job == job }) else {
-					if brainTask == .working, quietSeqs.contains(requestSeq) { quietJobs.insert(job) }
-					tasks.append(RunningTask(job: job, name: name, steps: steps))
+					if !isRoutine, brainTask == .working, quietSeqs.contains(requestSeq) { quietJobs.insert(job) }
+					tasks.append(RunningTask(job: job, name: name, steps: steps, isRoutine: isRoutine))
 					break
 				}
 				let isFurther = steps.map { $0.done > (tasks[index].steps?.done ?? -1) } ?? false
 				tasks[index].steps = steps
-				if isFurther { showTaskProgress() }
+				if isFurther, !isRoutine { showTaskProgress() }
 			case .done, .failed, .stopped:
 				if status == .stopped { stopTaskSpeech(jobs: [job]) }
 				// A finished task's result arrives (and is removed) just before this.

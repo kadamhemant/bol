@@ -11,12 +11,14 @@ enum SettingsPreview {
 		try? FileManager.default.createDirectory(atPath: directory, withIntermediateDirectories: true)
 		for pane in Pane.allCases {
 			let model = SettingsModel(config: Config())
+			model.routines = .sample()
 			let content: AnyView
 			switch pane {
 			case .assistant: content = AnyView(AssistantPane(model: model))
 			case .voice: content = AnyView(VoicePane(model: model))
 			case .listening: content = AnyView(ListeningPane(model: model))
 			case .dictation: content = AnyView(DictationPane(model: model, history: model.dictations))
+			case .routines: content = AnyView(RoutinesPane(model: model, routines: model.routines))
 			case .shortcuts: content = AnyView(ShortcutsPane(model: model))
 			case .memory: content = AnyView(MemoryPane(model: model))
 			case .general: content = AnyView(GeneralPane(model: model))
@@ -42,6 +44,7 @@ enum SettingsPreview {
 	/// The real window, built the way SettingsWindowController builds it, on each pane.
 	@MainActor private static func renderWindow(to directory: String) {
 		let model = SettingsModel(config: Config())
+		model.routines = .sample()
 		model.checkEngine()
 		let deadline = Date().addingTimeInterval(15)
 		while model.engine == nil, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }

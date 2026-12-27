@@ -1391,7 +1391,13 @@ test('no session has Claude Code’s own scheduler, and only the conversation ca
 	const { run } = await runEmailCheck(q)
 	const names = (query: FakeQuery) => query.options.mcpServers.bol.tools.map((t) => t.name)
 	for (const query of [q, run])
-		expect(query.options.disallowedTools).toEqual(['CronCreate', 'CronDelete', 'CronList', 'ScheduleWakeup'])
+		expect(query.options.disallowedTools).toEqual([
+			'CronCreate',
+			'CronDelete',
+			'CronList',
+			'ScheduleWakeup',
+			'RemoteTrigger',
+		])
 	expect(names(q)).toContain('create_routine')
 	const extra = ['routine', 'report_progress', 'ask_codex', 'show_card', 'start_task']
 	expect(names(run).filter((name) => extra.some((part) => name.includes(part)))).toEqual([])

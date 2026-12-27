@@ -60,6 +60,8 @@ final class SettingsModel: ObservableObject {
 	@Published var signingIn: Set<String> = []
 	/// Recent dictations (the controller's), for Settings → Dictation.
 	var dictations = DictationHistory()
+	/// The routines (the controller's), for Settings → Routines.
+	var routines = RoutinesModel()
 
 	// Voice
 	@Published private(set) var keyValidations: [APIKeyID: KeyValidation] = [:]

@@ -21,6 +21,8 @@ struct TaskSummary: Identifiable, Equatable {
 	let id: String
 	let name: String
 	let threadId: String?
+	/// The routine it's a run of.
+	var routineId: String? = nil
 	let sessionId: String
 	let startedAt: Date
 	var transcriptURL: URL?
@@ -69,6 +71,7 @@ enum TaskIndex {
 		let name: String
 		let sessionId: String
 		let threadId: String?
+		var routineId: String? = nil
 		let at: Date
 	}
 
@@ -92,7 +95,7 @@ enum TaskIndex {
 			if byId[taskId] == nil { order.append(taskId) }
 			byId[taskId] = Record(
 				taskId: taskId, name: name, sessionId: sessionId, threadId: object["threadId"] as? String,
-				at: byId[taskId]?.at ?? at)
+				routineId: object["routineId"] as? String, at: byId[taskId]?.at ?? at)
 		}
 		return order.compactMap { byId[$0] }
 	}
@@ -198,6 +201,8 @@ enum ThreadIndex {
 	@Published var openTaskId: String? {
 		didSet { if openTaskId != oldValue { loadViewed(isForced: true) } }
 	}
+	/// The routine opened from the sidebar, shown instead of either.
+	@Published var openRoutineId: String?
 	/// The transcript on screen: the open task's, or the selected thread's.
 	@Published private(set) var transcript: ThreadTranscript?
 	@Published private(set) var isLoadingTranscript = false
@@ -254,8 +259,12 @@ enum ThreadIndex {
 		tasks.filter { $0.threadId == threadId }.reversed()
 	}
 
+	/// A routine's runs, newest first.
+	func runs(routineId: String) -> [TaskSummary] { tasks.filter { $0.routineId == routineId }.reversed() }
+
 	/// Opens a task in the detail pane, selecting its thread.
 	func show(task: TaskSummary) {
+		openRoutineId = nil
 		if let threadId = task.threadId, threadId != selectedId { selectedId = threadId }
 		openTaskId = task.id
 	}
@@ -273,6 +282,7 @@ enum ThreadIndex {
 	func selectAdjacent(offset: Int) {
 		let visible = visibleThreads
 		guard !visible.isEmpty else { return }
+		openRoutineId = nil
 		let index = visible.firstIndex { $0.id == selectedId }.map { $0 + offset } ?? 0
 		selectedId = visible[min(max(index, 0), visible.count - 1)].id
 	}
@@ -511,8 +521,8 @@ enum ThreadIndex {
 		var cache = resultCache
 		let tasks = TaskIndex.records(text: text).map { record in
 			var task = TaskSummary(
-				id: record.taskId, name: record.name, threadId: record.threadId, sessionId: record.sessionId,
-				startedAt: record.at)
+				id: record.taskId, name: record.name, threadId: record.threadId, routineId: record.routineId,
+				sessionId: record.sessionId, startedAt: record.at)
 			guard let url = files[record.sessionId] else { return task }
 			let modified =
 				((try? FileManager.default.attributesOfItem(atPath: url.path))?[.modificationDate] as? Date)

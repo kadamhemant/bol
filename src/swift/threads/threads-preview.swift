@@ -11,14 +11,16 @@ enum ThreadsPreview {
 		wait(until: { store.hasLoadedList })
 		let ids = store.threads.map(\.id)
 		print("\(ids.count) thread(s), \(store.missingCount) missing")
-		// Each thread, then the newest task (opened from its thread), as the last image.
+		// A routine; then each thread, and the newest task (opened from its thread) as the last image.
 		let task = store.tasks.last { $0.transcriptURL != nil }
 		let views: [(id: String?, task: TaskSummary?)] =
-			(ids.isEmpty ? [(nil, nil)] : ids.map { ($0, nil) }) + (task.map { [($0.threadId, $0)] } ?? [])
+			[(ids.first, nil)] + (ids.isEmpty ? [(nil, nil)] : ids.map { ($0, nil) })
+			+ (task.map { [($0.threadId, $0)] } ?? [])
 		for (index, view) in views.enumerated() {
 			let id = view.id
 			store.openTaskId = nil
 			store.selectedId = id
+			store.openRoutineId = index == 0 ? "r1" : nil
 			if let task = view.task { store.show(task: task) }
 			wait(until: { id == nil || store.transcript != nil })
 			if let transcript = store.transcript {
@@ -27,7 +29,8 @@ enum ThreadsPreview {
 				)
 			}
 			let controller = NSHostingController(
-				rootView: ThreadsView(store: store, actions: ThreadsActions()).environment(\.colorScheme, .dark))
+				rootView: ThreadsView(store: store, routines: .sample(), actions: ThreadsActions())
+					.environment(\.colorScheme, .dark))
 			let window = NSWindow(contentViewController: controller)
 			window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
 			window.titlebarAppearsTransparent = true

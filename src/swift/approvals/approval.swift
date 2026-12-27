@@ -25,6 +25,8 @@ struct Approval: Decodable, Equatable, Identifiable {
 	/// Bol wrote what's on the card itself: it isn't the exact thing that will happen.
 	let isDescribed: Bool
 	let fields: [Field]
+	/// What "Always Allow in This Routine" covers; nil where that isn't offered.
+	var always: String? = nil
 }
 
 /// The cards waiting for your answer, and which one is showing. The brain owns the list; this only mirrors it.

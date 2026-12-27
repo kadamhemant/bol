@@ -51,6 +51,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			} else {
 				Task { @MainActor in session.threads.show(taskId: job) }
 			}
+		case .routine(let id):
+			// Deleted since, or about several: the list.
+			if session.controller.routines.routine(id: id) != nil {
+				Task { @MainActor in session.threads.show(routineId: id) }
+			} else {
+				UserDefaults.standard.set(Pane.routines.rawValue, forKey: "settingsPane")
+				session.settings.show()
+			}
 		}
 	}
 
@@ -68,6 +76,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 		let model = SettingsModel(config: config, isPersisting: true)
 		model.dictations = controller.dictations
+		model.routines = controller.routines
 		model.onChange = { [weak self, weak controller] config in
 			controller?.reloadConfig(config: config)
 			self?.applyShortcuts(config: config)
@@ -95,6 +104,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 		let settings = SettingsWindowController(model: model)
 		let threads = ThreadsWindowController(
+			routines: controller.routines,
 			actions: ThreadsActions(
 				talk: { [weak controller] in controller?.talkNow() },
 				newConversation: { [weak controller] in

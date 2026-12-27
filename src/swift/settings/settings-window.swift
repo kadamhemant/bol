@@ -70,6 +70,7 @@ struct SettingsView: View {
 						case .assistant: AssistantPane(model: model)
 						case .listening: ListeningPane(model: model)
 						case .dictation: DictationPane(model: model, history: model.dictations)
+						case .routines: RoutinesPane(model: model, routines: model.routines)
 						case .shortcuts: ShortcutsPane(model: model)
 						case .memory: MemoryPane(model: model)
 						case .general: GeneralPane(model: model)
