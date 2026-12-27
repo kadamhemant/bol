@@ -298,7 +298,7 @@ final class OnboardingModel: ObservableObject {
 				return
 			}
 			guard speechTest == .connecting else { return }  // cancelled meanwhile
-			let session = ClaudeSpeechToTextSession()
+			let session = ClaudeSpeechToTextSession(words: settings.config.dictation.words)
 			var finals: [String] = []
 			session.onTranscript = { [weak self, weak session] transcript in
 				guard let self, let session, session === self.speechSession else { return }

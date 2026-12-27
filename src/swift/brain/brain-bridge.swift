@@ -42,6 +42,8 @@ final class BrainBridge {
 		case mcpSignIn(name: String, url: String?, error: String?)
 		/// The sign-in ended: the server's status now (connected, failed, needs-auth when it timed out…).
 		case mcpSignInDone(name: String, status: String)
+		/// What Claude made of a text sent with `rewrite`.
+		case rewritten(Rewritten)
 		/// The brain process restarted. Running tasks carry on in the next one, unless it isn't coming back.
 		case restarted(isComingBack: Bool)
 	}
@@ -51,6 +53,18 @@ final class BrainBridge {
 		let text: String
 		let isError: Bool
 		let notificationSeq: Int
+	}
+
+	struct Rewritten: Decodable, Equatable {
+		enum Kind: String, Decodable {
+			case replace, answer
+			/// It takes more than the text: it goes to the conversation.
+			case task
+			case error
+		}
+		let id: String
+		let kind: Kind
+		let text: String
 	}
 
 	struct Skill: Decodable, Equatable, Identifiable {
@@ -210,13 +224,23 @@ final class BrainBridge {
 		running?.terminate()
 	}
 
-	/// `seq` numbers the request, so a late `idle` for an earlier one can be told apart.
-	func say(text: String, seq: Int) {
+	/// `seq` numbers the request, so a late `idle` for an earlier one can be told apart. `selection` is text you
+	/// selected and said this about: it travels apart from your words, so nothing in it can pass for them.
+	func say(text: String, seq: Int, selection: TextSelection? = nil) {
 		// A failed launch already reported its error. A failed write has no idle coming either.
-		if !send(command: .say(text: text, seq: seq)), process != nil {
+		if !send(command: .say(text: text, seq: seq, selection: selection?.text, app: selection?.place.app)),
+			process != nil
+		{
 			onEvent?(.result(text: "I couldn't send that request.", isError: true, job: nil, isDelegated: false))
 		}
 	}
+	/// A rewrite is likely in a moment: Claude gets ready while you're still speaking.
+	func prepareRewrite() { send(command: .prepareRewrite) }
+	/// Works on text outside the conversation, in a session that can only answer; answered with `rewritten`.
+	func rewrite(id: String, mode: RewriteMode, text: String, instruction: String?, app: String?) -> Bool {
+		send(command: .rewrite(id: id, mode: mode, text: text, instruction: instruction, app: app))
+	}
+	func cancelRewrite(id: String) { send(command: .cancelRewrite(id: id)) }
 	/// A follow-up for a task (from the Threads window); a finished task picks up its session again.
 	/// `isByHand`: you typed it yourself, so a "yes" in it counts as yours.
 	func message(task job: String, text: String, isByHand: Bool) {
@@ -266,8 +290,13 @@ final class BrainBridge {
 
 	// MARK: Protocol
 
+	enum RewriteMode: String, Encodable { case edit, polish }
+
 	enum Command: Encodable {
-		case say(text: String, seq: Int)
+		case say(text: String, seq: Int, selection: String? = nil, app: String? = nil)
+		case rewrite(id: String, mode: RewriteMode, text: String, instruction: String?, app: String?)
+		case prepareRewrite
+		case cancelRewrite(id: String)
 		case messageTask(job: String, text: String, isByHand: Bool)
 		case answerApproval(id: String, answer: ApprovalCards.Answer, seq: Int?)
 		case routine(id: String, action: Routine.Action, key: String?)
@@ -283,16 +312,30 @@ final class BrainBridge {
 
 		private enum Key: String, CodingKey {
 			case type, text, job, jobs, seq, id, isError, images, sessionId, name, isByHand, isApproved, edits,
-				isAlways, action, key, percent, limit
+				isAlways, action, key, percent, limit, selection, app, mode, instruction
 		}
 
 		func encode(to encoder: Encoder) throws {
 			var container = encoder.container(keyedBy: Key.self)
 			switch self {
-			case .say(let text, let seq):
+			case .say(let text, let seq, let selection, let app):
 				try container.encode("say", forKey: .type)
 				try container.encode(text, forKey: .text)
 				try container.encode(seq, forKey: .seq)
+				try container.encodeIfPresent(selection, forKey: .selection)
+				try container.encodeIfPresent(app, forKey: .app)
+			case .rewrite(let id, let mode, let text, let instruction, let app):
+				try container.encode("rewrite", forKey: .type)
+				try container.encode(id, forKey: .id)
+				try container.encode(mode, forKey: .mode)
+				try container.encode(text, forKey: .text)
+				try container.encodeIfPresent(instruction, forKey: .instruction)
+				try container.encodeIfPresent(app, forKey: .app)
+			case .prepareRewrite:
+				try container.encode("prepareRewrite", forKey: .type)
+			case .cancelRewrite(let id):
+				try container.encode("cancelRewrite", forKey: .type)
+				try container.encode(id, forKey: .id)
 			case .messageTask(let job, let text, let isByHand):
 				try container.encode(isByHand, forKey: .isByHand)
 				try container.encode("messageTask", forKey: .type)
@@ -366,13 +409,14 @@ final class BrainBridge {
 		case skills([Skill])
 		case mcpSignIn(name: String, url: String?, error: String?)
 		case mcpSignInDone(name: String, status: String)
+		case rewritten(Rewritten)
 		case log(String)
 
 		private enum Kind: String, Decodable {
 			case ready, tool, announcement, progress, text, result, idle, control, cancelControl, tasksStopped,
 				mcpStatus, screen,
 				task, routines, routineNotice, approval, approvalDone, skills, mcpSignIn,
-				mcpSignInDone, log
+				mcpSignInDone, rewritten, log
 		}
 		private enum Key: String, CodingKey {
 			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
@@ -448,6 +492,7 @@ final class BrainBridge {
 			case .mcpSignInDone:
 				self = .mcpSignInDone(
 					name: try c.decode(String.self, forKey: .name), status: try c.decode(String.self, forKey: .status))
+			case .rewritten: self = .rewritten(try Rewritten(from: decoder))
 			case .log: self = .log(try c.decode(String.self, forKey: .msg))
 			}
 		}
@@ -529,6 +574,7 @@ final class BrainBridge {
 		case .mcpSignIn(let name, let url, let error): onEvent?(.mcpSignIn(name: name, url: url, error: error))
 		case .mcpSignInDone(let name, let status): onEvent?(.mcpSignInDone(name: name, status: status))
 		case .screen(let reason, let job): onEvent?(.screen(reason: reason, job: job))
+		case .rewritten(let rewritten): onEvent?(.rewritten(rewritten))
 		case .log(let message): Log.info(message: "brain: \(message)")
 		}
 	}

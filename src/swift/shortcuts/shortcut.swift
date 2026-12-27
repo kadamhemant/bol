@@ -109,7 +109,7 @@ struct KeyGlyph: Equatable, Hashable {
 
 /// Bol's global shortcuts. Each one works from any app.
 enum ShortcutAction: String, CaseIterable, Identifiable {
-	case talk, typeRequest, pasteLastDictation, openBol, newConversation
+	case talk, typeRequest, editSelection, pasteLastDictation, openBol, newConversation
 
 	var id: String { rawValue }
 
@@ -117,6 +117,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 		switch self {
 		case .talk: return "Talk to Bol"
 		case .typeRequest: return "Type to Bol"
+		case .editSelection: return "Work on selected text"
 		case .pasteLastDictation: return "Paste last dictation"
 		case .openBol: return "Open Bol"
 		case .newConversation: return "New conversation"
@@ -127,6 +128,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 		switch self {
 		case .talk: return "Start talking, or interrupt Bol and talk"
 		case .typeRequest: return "Replies to it are shown, not spoken"
+		case .editSelection: return "Say “make this shorter” or ask about it"
 		case .pasteLastDictation: return "Pastes it again where you're typing"
 		case .openBol: return "Threads, tasks and what Bol did"
 		case .newConversation: return "Bol starts fresh from here"
@@ -137,6 +139,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 		switch self {
 		case .talk: return "mic"
 		case .typeRequest: return "keyboard"
+		case .editSelection: return "character.cursor.ibeam"
 		case .pasteLastDictation: return "doc.on.clipboard"
 		case .openBol: return "bubble.left.and.text.bubble.right"
 		case .newConversation: return "square.and.pencil"
@@ -147,6 +150,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 		switch self {
 		case .talk: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.command])
 		case .typeRequest: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.option, .shift])
+		case .editSelection: return Shortcut(keyCode: kVK_ANSI_E, modifiers: [.option, .shift])
 		case .pasteLastDictation: return Shortcut(keyCode: kVK_ANSI_V, modifiers: [.option, .shift])
 		case .openBol, .newConversation: return nil
 		}
@@ -158,6 +162,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 struct ShortcutSettings: Equatable {
 	var talk = ShortcutAction.talk.defaultShortcut
 	var typeRequest = ShortcutAction.typeRequest.defaultShortcut
+	var editSelection = ShortcutAction.editSelection.defaultShortcut
 	var pasteLastDictation = ShortcutAction.pasteLastDictation.defaultShortcut
 	var openBol = ShortcutAction.openBol.defaultShortcut
 	var newConversation = ShortcutAction.newConversation.defaultShortcut
@@ -167,6 +172,7 @@ struct ShortcutSettings: Equatable {
 			switch action {
 			case .talk: return talk
 			case .typeRequest: return typeRequest
+			case .editSelection: return editSelection
 			case .pasteLastDictation: return pasteLastDictation
 			case .openBol: return openBol
 			case .newConversation: return newConversation
@@ -176,6 +182,7 @@ struct ShortcutSettings: Equatable {
 			switch action {
 			case .talk: talk = newValue
 			case .typeRequest: typeRequest = newValue
+			case .editSelection: editSelection = newValue
 			case .pasteLastDictation: pasteLastDictation = newValue
 			case .openBol: openBol = newValue
 			case .newConversation: newConversation = newValue
@@ -230,7 +237,7 @@ struct ShortcutSettings: Equatable {
 
 extension ShortcutSettings: Codable {
 	private enum CodingKeys: String, CodingKey {
-		case talk, typeRequest, pasteLastDictation, openBol, newConversation
+		case talk, typeRequest, editSelection, pasteLastDictation, openBol, newConversation
 	}
 
 	init(from decoder: Decoder) throws {
@@ -245,11 +252,11 @@ extension ShortcutSettings: Codable {
 		openBol = try value(key: .openBol, fallback: defaults.openBol)
 		newConversation = try value(key: .newConversation, fallback: defaults.newConversation)
 		typeRequest = try value(key: .typeRequest, fallback: defaults.typeRequest)
-		// Added later than the others: its default must not take keys you'd already given to one of them.
-		if !container.contains(.typeRequest), let shortcut = typeRequest,
-			action(using: shortcut, except: .typeRequest) != nil
-		{
-			typeRequest = nil
+		editSelection = try value(key: .editSelection, fallback: defaults.editSelection)
+		// Added later than the others: their defaults must not take keys you'd already given to one of them.
+		for (key, action) in [(CodingKeys.typeRequest, ShortcutAction.typeRequest), (.editSelection, .editSelection)]
+		where !container.contains(key) {
+			if let shortcut = self[action], self.action(using: shortcut, except: action) != nil { self[action] = nil }
 		}
 	}
 
@@ -258,6 +265,7 @@ extension ShortcutSettings: Codable {
 		var container = encoder.container(keyedBy: CodingKeys.self)
 		try container.encode(talk, forKey: .talk)
 		try container.encode(typeRequest, forKey: .typeRequest)
+		try container.encode(editSelection, forKey: .editSelection)
 		try container.encode(pasteLastDictation, forKey: .pasteLastDictation)
 		try container.encode(openBol, forKey: .openBol)
 		try container.encode(newConversation, forKey: .newConversation)

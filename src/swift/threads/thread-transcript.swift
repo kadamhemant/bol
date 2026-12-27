@@ -272,9 +272,18 @@ enum TranscriptParser {
 	}
 
 	/// Bol sends notes ("[A background task finished…]") ahead of what the user said, as separate
-	/// bracketed paragraphs. Returns the request without them, and the notes.
+	/// bracketed paragraphs. Returns the request without them, and the notes. Text you selected and asked about
+	/// comes after the request (see quote.ts); only a mention of it is kept.
 	static func splitNotes(text: String) -> (request: String, notes: [String]) {
+		var text = text
 		var notes: [String] = []
+		let quotation = #"\n\n\[The user selected this text( in [^\[\]\n]+?)? and asked the above about it\."#
+		if let range = text.range(of: quotation, options: .regularExpression) {
+			let place = text[range].range(of: #" in .+ and asked"#, options: .regularExpression)
+				.map { text[$0].dropLast(" and asked".count) }
+			notes.append("About text you selected\(place ?? "")")
+			text = String(text[..<range.lowerBound])
+		}
 		var rest: [String] = []
 		for paragraph in text.components(separatedBy: "\n\n") {
 			let trimmed = paragraph.trimmingCharacters(in: .whitespacesAndNewlines)

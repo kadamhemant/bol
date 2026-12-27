@@ -8,6 +8,12 @@ struct DictationSettings: Codable, Equatable {
 	var key = DictationKey.fn
 	/// Double-tap the key to keep dictating without holding it; tap again to paste.
 	var isDoubleTapLockEnabled = true
+	/// Leave out "um" and "uh" (see `FillerWords`).
+	var isFillerRemovalEnabled = true
+	/// Have Claude fix the grammar before it's pasted (see `Polish`).
+	var isPolishEnabled = false
+	/// Names and terms to spell right, newest first (see `SpokenWords`).
+	var words: [String] = []
 }
 
 /// A modifier key held on its own to dictate.

@@ -14,15 +14,22 @@ final class Controller {
 		case followUp
 		/// The dictation key: what you say is pasted into `app` (the app in front), not sent to Bol.
 		case dictation(app: String?)
+		/// ⌥⇧E: what to do with the text selected in `app`. The text itself isn't here, as modes are logged.
+		case selection(app: String?)
 
-		/// What's said goes to Bol (not pasted into an app).
+		/// What's said goes to the conversation (not to an app, or about text in one).
 		var isForBol: Bool {
-			if case .dictation = self { return false }
-			return true
+			switch self {
+			case .manual, .followUp: return true
+			case .dictation, .selection: return false
+			}
 		}
 
 		/// A finishing dictation goes to another app, even if the conversation changes.
-		func shouldAbortOnStop(isFinishing: Bool) -> Bool { isForBol || !isFinishing }
+		func shouldAbortOnStop(isFinishing: Bool) -> Bool {
+			if case .dictation = self { return !isFinishing }
+			return true
+		}
 
 		/// Esc or × while talking to Bol also stops the request it's working on; a dictation leaves it alone.
 		func shouldStopWorkOnCancel(isWorking: Bool) -> Bool { isForBol && isWorking }
@@ -35,15 +42,18 @@ final class Controller {
 		/// A request is being typed in the voice bar.
 		case typing
 		case thinking
+		/// Claude is working on text outside the conversation: a selection, or Polish.
+		case rewriting
 		/// Reading a reply aloud; `then` is what to listen for afterwards.
 		case speaking(then: ListenMode?)
 
-		enum Dismissal { case cancelListening, closeTyping, stop, hide }
+		enum Dismissal { case cancelListening, closeTyping, cancelRewrite, stop, hide }
 
 		var dismissal: Dismissal {
 			switch self {
 			case .listening: return .cancelListening
 			case .typing: return .closeTyping
+			case .rewriting: return .cancelRewrite
 			case .thinking, .speaking: return .stop
 			case .starting, .idle: return .hide
 			}
@@ -93,6 +103,18 @@ final class Controller {
 		}
 	}
 
+	/// Text Claude is working on outside the conversation. An answer to an older one is ignored by id.
+	private struct Rewrite {
+		enum Kind {
+			case edit(TextSelection, instruction: String)
+			/// `pid`: the app it's meant for.
+			case polish(text: String, original: String, app: String?, pid: pid_t?)
+		}
+
+		let id = UUID().uuidString
+		let kind: Kind
+	}
+
 	/// One reply being spoken. Callbacks from an older one are ignored by identity.
 	final class Speech {
 		/// What it answers, shown above it.
@@ -129,6 +151,8 @@ final class Controller {
 	var onSkills: (([BrainBridge.Skill]) -> Void)?
 	/// An MCP sign-in started (`isWaiting`) or ended, for Settings.
 	var onMCPSignIn: ((_ name: String, _ isWaiting: Bool) -> Void)?
+	/// You spelled a name for Bol ("Priyanka is spelled…").
+	var onWordSpelled: ((String) -> Void)?
 
 	private(set) var state = State.starting {
 		didSet {
@@ -255,6 +279,10 @@ final class Controller {
 	private var progress = ProgressTracker()
 	private var progressTimer: Timer?
 	private var listening: Listening?
+	private let selectionReader = SelectionReader()
+	/// What you selected, while you say what to do with it.
+	private var selection: TextSelection?
+	private var rewrite: Rewrite?
 	private var speech: Speech?
 	private var hasStarted = false
 	/// Settings is playing a voice sample: other apps go quiet for it as for a reply.
@@ -339,8 +367,9 @@ final class Controller {
 
 	/// ⌘J: start talking. Interrupts speech. It never sends: Enter does (see `enterPressed`).
 	func talkNow() {
+		settleRewrite()
 		switch state {
-		case .listening(.dictation):
+		case .listening(.dictation), .listening(.selection):
 			abortListening()  // talk to Bol instead
 			beginListening(mode: .manual)
 		case .listening:
@@ -348,7 +377,7 @@ final class Controller {
 		case .typing:
 			hud.stopTyping()  // what's typed so far stays for next time
 			beginListening(mode: .manual)
-		case .speaking, .starting, .idle, .thinking:
+		case .speaking, .starting, .idle, .thinking, .rewriting:
 			stopSpeaking()
 			beginListening(mode: .manual)
 		}
@@ -356,11 +385,12 @@ final class Controller {
 
 	/// ⌥⇧J or "Type to Bol…": a field in the voice bar instead of the microphone.
 	func typeNow() {
+		settleRewrite()
 		switch state {
 		case .starting: return
 		case .listening: abortListening()
 		case .speaking: stopSpeaking()
-		case .typing, .idle, .thinking: break
+		case .typing, .idle, .thinking, .rewriting: break
 		}
 		hud.model.attachments = pendingFiles
 		state = .typing
@@ -401,6 +431,7 @@ final class Controller {
 		pendingFiles = []
 		hud.model.attachments = []
 		hud.stopTyping()
+		settleRewrite()
 		// Stop the foreground. Voice Stop also calls stopTasks. Switching threads leaves jobs alone.
 		stops.throughSeq = requestSeq
 		computer.cancel(job: nil)
@@ -517,7 +548,7 @@ final class Controller {
 		case .listening(.followUp) where listening?.commandText.isEmpty == true:
 			abortListening()
 			goIdle()
-		case .starting, .idle, .thinking, .listening, .typing: break
+		case .starting, .idle, .thinking, .listening, .typing, .rewriting: break
 		}
 	}
 
@@ -530,15 +561,16 @@ final class Controller {
 		hud.model.attachments = pendingFiles
 		hud.model.isDragActive = false
 		Log.info(message: "attached: \(new.count) file(s)")
+		settleRewrite()
 		switch state {
 		case .listening(.manual), .listening(.followUp):
 			listening?.lastChangeAt = Date()  // more time to say what to do with it
 		case .typing:
 			hud.typing()  // the keyboard may be with the app the files came from
-		case .listening(.dictation):
+		case .listening(.dictation), .listening(.selection):
 			abortListening()
 			beginListening(mode: .manual)
-		case .speaking, .starting, .idle, .thinking:
+		case .speaking, .starting, .idle, .thinking, .rewriting:
 			stopSpeaking()
 			beginListening(mode: .manual)
 		}
@@ -546,7 +578,9 @@ final class Controller {
 
 	/// Sends what you said to the thread, with any dropped files. Unless you asked Bol to stay with you, it
 	/// works out of sight and comes back when it's done or has a question.
-	private func sendToThread(text: String, isShown: Bool, isTyped: Bool = false) {
+	private func sendToThread(
+		text: String, isShown: Bool, isTyped: Bool = false, selection: TextSelection? = nil
+	) {
 		if !isTyped { NSSound(named: "Pop")?.play() }
 		let files = pendingFiles
 		pendingFiles = []
@@ -563,7 +597,7 @@ final class Controller {
 			if !isTyped { acknowledgeIfSlow(seq: requestSeq) }
 		}
 		// A launch failure can call handleBrain synchronously. Set up the UI before sending.
-		brain.say(text: Self.message(text: text, files: files), seq: requestSeq)
+		brain.say(text: Self.message(text: text, files: files), seq: requestSeq, selection: selection)
 		onStateChange?()
 	}
 
@@ -654,11 +688,24 @@ final class Controller {
 	var isBusyTalking: Bool {
 		switch state {
 		case .listening, .speaking: return true
-		case .starting, .idle, .thinking, .typing: return false
+		case .starting, .idle, .thinking, .typing, .rewriting: return false
 		}
 	}
 
 	#if BOL_DEV_HOOKS
+		/// Say `instruction` about `selection` as if it had been selected in an app that's gone since.
+		func rehearse(selection text: String, instruction: String) {
+			brain.prepareRewrite()
+			selection = TextSelection(text: text, place: TextPlace(pid: -1, app: "Notes", focus: nil), isCopied: false)
+			handleUtterance(text: instruction, mode: .selection(app: "Notes"))
+		}
+
+		/// Dictate `text`, up to where it would be pasted.
+		func rehearse(dictation text: String) {
+			if config.dictation.isPolishEnabled { brain.prepareRewrite() }
+			handleUtterance(text: text, mode: .dictation(app: "Notes"))
+		}
+
 		/// Play a typed request as if it had been dictated, for demo recordings.
 		func inject(text: String, isInstant: Bool = false) {
 			if state == .typing { closeTyping() }
@@ -702,6 +749,7 @@ final class Controller {
 			pendingFiles = []
 			hud.model.attachments = []
 			closeTyping()
+		case .cancelRewrite: settleRewrite()
 		case .stop: stopEverything()
 		case .hide: hud.hide()
 		}
@@ -746,7 +794,7 @@ final class Controller {
 	private func updateEscKey() {
 		let isWanted: Bool
 		switch state {
-		case .speaking, .thinking, .listening: isWanted = true
+		case .speaking, .thinking, .listening, .rewriting: isWanted = true
 		case .typing: isWanted = false  // the field handles it, and other apps keep theirs
 		case .starting, .idle: isWanted = hud.model.isVisible && !hud.model.isPassive
 		}
@@ -764,7 +812,7 @@ final class Controller {
 		switch state {
 		case .listening(.dictation): isWanted = false  // Enter belongs to the app you're dictating into
 		case .listening: isWanted = true
-		case .starting, .idle, .typing, .thinking, .speaking: isWanted = false
+		case .starting, .idle, .typing, .thinking, .rewriting, .speaking: isWanted = false
 		}
 		if isWanted, enterKeys.isEmpty {
 			enterKeys = [kVK_Return, kVK_ANSI_KeypadEnter].compactMap { key in
@@ -790,7 +838,7 @@ final class Controller {
 			stopSpeaking()
 			hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: readingSeconds(text: lastReply) + 2)
 			goIdle()
-		case .listening, .typing, .thinking, .starting, .idle:
+		case .listening, .typing, .thinking, .rewriting, .starting, .idle:
 			closeFromHUD()
 		}
 	}
@@ -800,7 +848,7 @@ final class Controller {
 	private var isMicNeeded: Bool {
 		switch state {
 		case .listening: return true
-		case .starting, .idle, .typing, .thinking, .speaking: return false
+		case .starting, .idle, .typing, .thinking, .rewriting, .speaking: return false
 		}
 	}
 
@@ -815,7 +863,7 @@ final class Controller {
 		switch state {
 		case .listening: isTalking = listening?.isRevealed ?? true
 		case .speaking: isTalking = true
-		case .starting, .idle, .typing, .thinking: isTalking = false
+		case .starting, .idle, .typing, .thinking, .rewriting: isTalking = false
 		}
 		ducker.setDucked(isDucked: isTalking || isPlayingSample)
 	}
@@ -861,6 +909,9 @@ final class Controller {
 		case .followUp: hud.followUp(previousReply: lastReply, seconds: config.followUpSeconds)
 		case .manual:
 			hud.listening()
+		case .selection(let app):
+			hud.listening(
+				status: app.map { "Selected in \($0)" } ?? "Selected text", selection: selection?.text ?? "")
 		case .dictation(let app):
 			DispatchQueue.main.asyncAfter(deadline: .now() + Constants.dictationRevealSeconds) {
 				[weak self, weak current] in
@@ -869,6 +920,7 @@ final class Controller {
 				self.hud.dictating(app: app, isLocked: false)
 				if !current.rawText.isEmpty { self.hud.transcript(text: current.rawText) }
 				self.updateDucking()
+				if self.config.dictation.isPolishEnabled { self.brain.prepareRewrite() }
 			}
 		}
 
@@ -947,7 +999,7 @@ final class Controller {
 		let noSpeechTimeout: Double
 		switch current.mode {
 		case .followUp: noSpeechTimeout = config.followUpSeconds
-		case .manual: noSpeechTimeout = Constants.manualNoSpeechTimeout
+		case .manual, .selection: noSpeechTimeout = Constants.manualNoSpeechTimeout
 		case .dictation: noSpeechTimeout = Constants.maxUtteranceSeconds  // you decide when it ends
 		}
 		// Pauses never end a turn: once you've said something, only Enter (or the length cap) sends it.
@@ -1004,6 +1056,7 @@ final class Controller {
 		current.tick?.invalidate()
 		current.session.cancel()
 		audioQueue.sync { audioTarget = nil }
+		if case .selection = current.mode { selection = nil }
 	}
 
 	// MARK: Commands
@@ -1013,6 +1066,14 @@ final class Controller {
 		switch mode {
 		case .dictation(let app):
 			paste(dictation: text, app: app)
+		case .selection:
+			let selected = selection
+			selection = nil
+			guard let selected, !text.isEmpty, !Intent.isStopCommand(text: text) else {
+				resumeAfterListening()
+				return
+			}
+			work(on: selected, instruction: text)
 		case .manual, .followUp:
 			guard !text.isEmpty else {
 				if pendingFiles.isEmpty {
@@ -1028,6 +1089,12 @@ final class Controller {
 
 	/// What you said or typed to Bol.
 	private func handleRequest(text: String, isTyped: Bool) {
+		if pendingFiles.isEmpty, let word = SpokenWords.spelled(in: text) {
+			onWordSpelled?(word)
+			hud.notice(title: "I'll spell it \(word)", icon: "character.book.closed", hideAfter: 2.2)
+			goIdle(lingerSeconds: 2.2)
+			return
+		}
 		if Intent.isBackgroundCommand(text: text) {
 			sendToBackground()
 			return
@@ -1185,8 +1252,13 @@ final class Controller {
 			progress.end(id: ProgressTracker.conversationId)
 			if state == .thinking { goIdle() }
 			onStateChange?()
+		case .rewritten(let rewritten):
+			receive(rewritten: rewritten)
 		case .restarted(let isComingBack):
 			computer.cancel()
+			if let rewrite {
+				receive(rewritten: .init(id: rewrite.id, kind: .error, text: "Bol's brain restarted. Try again."))
+			}
 			stops = ControlStops()
 			approvals.removeAll()  // the next brain sends the ones still waiting
 			brainTask = .idle
@@ -1238,7 +1310,7 @@ final class Controller {
 				return
 			}
 			// Finishing a transcript releases the mic before the text arrives.
-			if listening != nil || !isThreadShown {
+			if listening != nil || !isThreadShown || state == .rewriting {
 				deliver(
 					background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs, isQuiet: isQuiet))
 				return
@@ -1425,6 +1497,7 @@ final class Controller {
 	}
 
 	private func startDictating() {
+		settleRewrite()
 		switch state {
 		case .starting, .listening, .typing:
 			// Bol is already listening to you.
@@ -1432,7 +1505,7 @@ final class Controller {
 			return
 		case .speaking:
 			stopSpeaking()
-		case .idle, .thinking:
+		case .idle, .thinking, .rewriting:
 			break
 		}
 		beginListening(mode: .dictation(app: NSWorkspace.shared.frontmostApplication?.localizedName))
@@ -1443,7 +1516,16 @@ final class Controller {
 			resumeAfterListening()
 			return
 		}
-		dictations.add(text: text, app: app)
+		let cleaned = config.dictation.isFillerRemovalEnabled ? FillerWords.removed(from: text) : text
+		if config.dictation.isPolishEnabled, Polish.isWorthwhile(text: cleaned) {
+			polish(text: cleaned, original: text, app: app)
+		} else {
+			paste(text: cleaned, original: text, app: app)
+		}
+	}
+
+	private func paste(text: String, original: String, app: String?) {
+		dictations.add(text: text, app: app, original: original)
 		if Paster.paste(text: text) {
 			resumeAfterListening()
 		} else {
@@ -1452,6 +1534,177 @@ final class Controller {
 				title: "Copied, not pasted",
 				detail: "Allow Bol under Privacy & Security → Accessibility to paste into apps. It's on your clipboard."
 			)
+		}
+	}
+
+	/// After waiting for Polish. If you've gone to another app since, it doesn't belong there.
+	private func paste(text: String, original: String, app: String?, pid: pid_t?) {
+		guard pid != NSWorkspace.shared.frontmostApplication?.processIdentifier else {
+			paste(text: text, original: original, app: app)
+			return
+		}
+		dictations.add(text: text, app: app, original: original)
+		showUnplaced(text: text, prompt: "", title: "You switched apps, so this wasn't pasted")
+	}
+
+	/// Has Claude fix the grammar first. What was heard is pasted if that takes too long.
+	private func polish(text: String, original: String, app: String?) {
+		let pid = NSWorkspace.shared.frontmostApplication?.processIdentifier
+		guard let id = begin(rewrite: .polish(text: text, original: original, app: app, pid: pid)) else { return }
+		hud.transcribing(text: text, status: "Polishing")
+		DispatchQueue.main.asyncAfter(deadline: .now() + Constants.polishSeconds) { [weak self] in
+			guard let self, self.rewrite?.id == id else { return }
+			Log.info(message: "polish: too slow, pasting it as it is")
+			self.settleRewrite()
+		}
+	}
+
+	// MARK: Selected text
+
+	/// ⌥⇧E: reads what's selected in the app in front and listens for what to do with it.
+	func editSelection() {
+		switch state {
+		case .starting, .listening(.selection): return
+		case .listening: abortListening()
+		case .typing: hud.stopTyping()
+		case .speaking: stopSpeaking()
+		case .idle, .thinking, .rewriting: break
+		}
+		settleRewrite()
+		state = workingState
+		brain.prepareRewrite()
+		selectionReader.read { [weak self] result in
+			// You pressed another shortcut while the app was copying.
+			guard let self, self.listening == nil, self.state == self.workingState else { return }
+			switch result {
+			case .success(let selection):
+				Log.info(
+					message:
+						"selection: \(Log.size(of: selection.text)), \(selection.isCopied ? "copied" : "read")\(selection.isReplaceable ? "" : ", can't be replaced")"
+				)
+				self.selection = selection
+				self.beginListening(mode: .selection(app: selection.place.app))
+			case .failure(let problem):
+				Log.info(message: "selection: \(problem)")
+				self.show(problem: problem)
+			}
+		}
+	}
+
+	private func show(problem: SelectionReader.Problem) {
+		switch problem {
+		case .needsAccessibility:
+			hud.error(
+				title: "Can't see your selection",
+				detail: "Allow Bol under Privacy & Security → Accessibility to work on text in other apps.")
+		case .secure:
+			hud.error(
+				title: "Bol doesn't read password fields",
+				detail: "Click outside it and try again. Some apps, such as Terminal, can block reading everywhere.")
+		case .nothingSelected:
+			hud.notice(
+				title: "Nothing selected", detail: "Select some text first, then press the shortcut",
+				icon: ShortcutAction.editSelection.icon, hideAfter: 2.4)
+		case .tooLong:
+			hud.notice(
+				title: "That's a lot of text", detail: "Select a shorter part, or ask Bol about the whole document",
+				icon: ShortcutAction.editSelection.icon, hideAfter: 3.5)
+		}
+	}
+
+	private func work(on selection: TextSelection, instruction: String) {
+		guard begin(rewrite: .edit(selection, instruction: instruction)) != nil else { return }
+		hud.thinking(prompt: instruction)
+	}
+
+	/// Hands text to Claude outside the conversation. Returns its id, or nil when that failed and was dealt with.
+	private func begin(rewrite kind: Rewrite.Kind) -> String? {
+		let rewrite = Rewrite(kind: kind)
+		self.rewrite = rewrite
+		state = .rewriting
+		let isSent: Bool
+		switch kind {
+		case .edit(let selection, let instruction):
+			isSent = brain.rewrite(
+				id: rewrite.id, mode: .edit, text: selection.text, instruction: instruction, app: selection.place.app)
+		case .polish(let text, _, let app, _):
+			isSent = brain.rewrite(id: rewrite.id, mode: .polish, text: text, instruction: nil, app: app)
+		}
+		guard !isSent else { return rewrite.id }
+		receive(rewritten: .init(id: rewrite.id, kind: .error, text: "I couldn't send that request."))
+		return nil
+	}
+
+	private func receive(rewritten: BrainBridge.Rewritten) {
+		guard let rewrite, rewrite.id == rewritten.id else { return }
+		switch rewrite.kind {
+		case .polish(let text, let original, let app, let pid):
+			self.rewrite = nil
+			let isUsable = rewritten.kind == .replace && Polish.isPlausible(polished: rewritten.text, original: text)
+			if !isUsable { Log.info(message: "polish: not usable, pasting it as it is") }
+			paste(text: isUsable ? rewritten.text : text, original: original, app: app, pid: pid)
+		case .edit(let selection, let instruction):
+			switch rewritten.kind {
+			case .replace:
+				replace(
+					selection: selection, with: selection.fitted(replacement: rewritten.text), instruction: instruction,
+					id: rewrite.id)
+			case .answer:
+				self.rewrite = nil
+				if config.isSilentMode {
+					showSilently(text: rewritten.text, prompt: instruction)
+				} else {
+					speak(text: rewritten.text, then: nil, prompt: instruction, jobs: [])
+				}
+			case .task:
+				self.rewrite = nil
+				sendToThread(text: instruction, isShown: false, selection: selection)
+			case .error:
+				self.rewrite = nil
+				goIdle()
+				hud.error(title: "Couldn't do that", detail: rewritten.text)
+			}
+		}
+	}
+
+	/// Puts the result where the selection was, if it's all still as you left it. Otherwise you get it to copy.
+	private func replace(selection: TextSelection, with text: String, instruction: String, id: String) {
+		guard selection.isReplaceable else {
+			rewrite = nil
+			showUnplaced(text: text, prompt: instruction, title: "Here it is")  // you can't type there
+			return
+		}
+		selectionReader.isStillThere(selection: selection) { [weak self] isThere in
+			guard let self, self.rewrite?.id == id else { return }  // cancelled
+			self.rewrite = nil
+			guard isThere, Paster.paste(text: text) else {
+				Log.info(message: "selection: gone, showing the result")
+				self.showUnplaced(
+					text: text, prompt: instruction, title: "Your selection changed, so nothing was replaced")
+				return
+			}
+			self.hud.notice(title: "Replaced", detail: "⌘Z puts back what was there", hideAfter: 1.8)
+			self.goIdle(lingerSeconds: 1.8)
+		}
+	}
+
+	private func showUnplaced(text: String, prompt: String, title: String) {
+		hud.result(text: text, prompt: prompt, title: title, hideAfter: readingSeconds(text: text) + 20)
+		goIdle()
+	}
+
+	/// Esc, or something else needs the voice bar: what was going to happen to a selection doesn't, and a dictation
+	/// is pasted as it is.
+	private func settleRewrite() {
+		guard let rewrite else { return }
+		self.rewrite = nil
+		brain.cancelRewrite(id: rewrite.id)
+		switch rewrite.kind {
+		case .edit:
+			Log.info(message: "selection: cancelled")
+			resumeAfterListening()
+		case .polish(let text, let original, let app, let pid):
+			paste(text: text, original: original, app: app, pid: pid)
 		}
 	}
 
@@ -1536,13 +1789,14 @@ final class Controller {
 	}
 
 	/// Silent mode: show the reply in the voice bar, no speech, no follow-up listening.
-	private func showSilently(text: String) {
+	private func showSilently(text: String, prompt: String? = nil) {
+		let prompt = prompt ?? lastPrompt
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
-		lastReplyPrompt = lastPrompt
+		lastReplyPrompt = prompt
 		lastSpokenJobs = []
 		isReplyUnspoken = true
-		hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: readingSeconds(text: lastReply) + 2)
+		hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: readingSeconds(text: lastReply) + 2)
 		state = workingState
 	}
 }

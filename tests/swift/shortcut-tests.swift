@@ -42,6 +42,24 @@ import Testing
 		#expect(loaded.openBol?.plainText == "⌥⇧J")
 		#expect(loaded.typeRequest == nil)
 	}
+	/// ⌥⇧E came later too.
+	@Test func editSelectionLeavesYourKeysAlone() throws {
+		func decode(_ json: String) throws -> ShortcutSettings {
+			try JSONDecoder().decode(ShortcutSettings.self, from: Data(json.utf8))
+		}
+		#expect(try decode("{}").editSelection?.plainText == "⌥⇧E")
+		#expect(try decode(#"{"editSelection": null}"#).editSelection == nil)
+		var mine = ShortcutSettings()
+		mine.openBol = mine.editSelection
+		mine.editSelection = nil
+		var saved = try #require(
+			try JSONSerialization.jsonObject(with: JSONEncoder().encode(mine)) as? [String: Any])
+		saved["editSelection"] = nil
+		let loaded = try JSONDecoder().decode(
+			ShortcutSettings.self, from: JSONSerialization.data(withJSONObject: saved))
+		#expect(loaded.openBol?.plainText == "⌥⇧E")
+		#expect(loaded.editSelection == nil)
+	}
 
 	@Test func refusesCombinationsThatGetInTheWay() {
 		let settings = ShortcutSettings()

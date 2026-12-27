@@ -56,7 +56,7 @@ final class MenuBarIcon {
 				let l = CGFloat(min(1, (self?.level() ?? 0) * 1.6))
 				return Self.listeningFrame(time: t, level: l)
 			}
-		case .thinking:
+		case .thinking, .rewriting:
 			animate { t in Self.thinkingFrame(time: t) }
 		case .speaking:
 			animate { t in Self.speakingFrame(time: t) }

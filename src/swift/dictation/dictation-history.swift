@@ -7,6 +7,8 @@ struct DictationRecord: Codable, Identifiable, Equatable {
 	let text: String
 	/// The app it was dictated into.
 	let app: String?
+	/// What you said, when Bol changed it before pasting.
+	var original: String?
 }
 
 /// Recent dictations, newest first, kept a week in ~/.bol/dictations.jsonl (on this Mac only), for
@@ -30,8 +32,9 @@ final class DictationHistory: ObservableObject {
 		}
 	}
 
-	func add(text: String, app: String?) {
-		let record = DictationRecord(at: Date(), text: text, app: app)
+	func add(text: String, app: String?, original: String? = nil) {
+		let record = DictationRecord(
+			at: Date(), text: text, app: app, original: original == text ? nil : original)
 		records.insert(record, at: 0)
 		queue.async {
 			guard var line = try? Self.encoder.encode(record) else { return }

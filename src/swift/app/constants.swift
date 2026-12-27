@@ -67,6 +67,8 @@ enum Constants {
 
 	/// Spelling hints for speech-to-text, so "Bol" isn't heard as "bowl" and "Claude" as "cloud".
 	static let speechKeyterms = ["Bol", "Claude", "Claude Code"]
+	/// How long Polish may take before what you dictated is pasted as it is.
+	static let polishSeconds = 2.0
 
 	// MARK: Voice loop timing (seconds)
 

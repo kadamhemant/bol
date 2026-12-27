@@ -10,7 +10,7 @@ struct ClaudeSpeechToText: SpeechToTextProvider {
 	let credential = ProviderCredential.claudeSubscription
 
 	func makeSession(config: Config) -> SpeechToTextSession {
-		ClaudeSpeechToTextSession()
+		ClaudeSpeechToTextSession(words: config.dictation.words)
 	}
 
 	@MainActor func settingsSection(model: SettingsModel) -> AnyView {
@@ -39,9 +39,12 @@ final class ClaudeSpeechToTextSession: NSObject, SpeechToTextSession, URLSession
 	private var keepAlive: Timer?
 	/// Interim text of the current segment, not yet confirmed final.
 	private var pending = ""
+	private let words: [String]
+
+	init(words: [String]) { self.words = words }
 
 	func start(claudeToken: String?) {
-		guard phase == .idle, let request = Self.makeRequest(token: claudeToken ?? "") else { return }
+		guard phase == .idle, let request = Self.makeRequest(token: claudeToken ?? "", words: words) else { return }
 
 		let session = URLSession(configuration: .default, delegate: self, delegateQueue: .main)
 		let task = session.webSocketTask(with: request)
@@ -56,7 +59,7 @@ final class ClaudeSpeechToTextSession: NSObject, SpeechToTextSession, URLSession
 		}
 	}
 
-	private static func makeRequest(token: String) -> URLRequest? {
+	static func makeRequest(token: String, words: [String]) -> URLRequest? {
 		guard var components = URLComponents(string: endpoint) else { return nil }
 		components.queryItems = [
 			.init(name: "encoding", value: "linear16"),
@@ -71,8 +74,8 @@ final class ClaudeSpeechToTextSession: NSObject, SpeechToTextSession, URLSession
 		request.setValue("Bearer \(token)", forHTTPHeaderField: "Authorization")
 		request.setValue("cli", forHTTPHeaderField: "x-app")
 		request.setValue("claude-cli/bol (external, cli)", forHTTPHeaderField: "User-Agent")
-		let terms = Constants.speechKeyterms.map { $0.replacingOccurrences(of: ",", with: " ") }.joined(separator: ",")
-		if !terms.isEmpty { request.setValue(String(terms.prefix(1024)), forHTTPHeaderField: "x-config-keyterms") }
+		request.setValue(
+			SpokenWords.hint(words: words, separator: ",", isASCIIOnly: true), forHTTPHeaderField: "x-config-keyterms")
 		return request
 	}
 
@@ -200,7 +203,7 @@ final class ClaudeSpeechToTextSession: NSObject, SpeechToTextSession, URLSession
 
 	/// Health check: opens the speech-to-text connection, sends nothing and closes it. Nil when it works.
 	static func probe(token: String, timeoutSeconds: Double = 10) async -> ServiceProblem? {
-		guard let request = makeRequest(token: token) else { return nil }
+		guard let request = makeRequest(token: token, words: []) else { return nil }
 		return await withCheckedContinuation { continuation in
 			let probe = ConnectionProbe(continuation: continuation)
 			let session = URLSession(configuration: .ephemeral, delegate: probe, delegateQueue: .main)

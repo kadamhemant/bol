@@ -95,6 +95,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		model.onRequestMCPStatus = { [weak controller] in controller?.brain.requestMCPStatus() }
 		model.onSignIn = { [weak controller] name in controller?.brain.signIn(server: name) }
 		controller.onSkills = { [weak model] skills in model?.skills = skills }
+		controller.onWordSpelled = { [weak model] word in
+			guard let model else { return }
+			model.config.dictation.words = SpokenWords.adding(word: word, to: model.config.dictation.words)
+		}
 		controller.onMCPSignIn = { [weak model] name, isWaiting in
 			if isWaiting { model?.signingIn.insert(name) } else { model?.signingIn.remove(name) }
 		}
@@ -191,6 +195,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		switch action {
 		case .talk: session.controller.talkNow()
 		case .typeRequest: session.controller.typeNow()
+		case .editSelection: session.controller.editSelection()
 		case .pasteLastDictation: session.controller.pasteLastDictation()
 		case .openBol: Task { @MainActor in session.threads.show() }
 		case .newConversation: session.controller.newConversation()
@@ -281,6 +286,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			center.addObserver(forName: Constants.sayNotification, object: nil, queue: .main) {
 				[weak controller] note in
 				guard let text = note.userInfo?["text"] as? String else { return }
+				if let selection = note.userInfo?["selection"] as? String {
+					controller?.rehearse(selection: selection, instruction: text)
+					return
+				}
+				if note.userInfo?["dictated"] != nil {
+					controller?.rehearse(dictation: text)
+					return
+				}
 				if note.userInfo?["typed"] != nil {
 					controller?.submit(text: text)
 					return
@@ -296,6 +309,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				case "newConversation": controller.newConversation()
 				case "sendToBackground": controller.sendToBackground()
 				case "type": controller.typeNow()
+				case "editSelection": controller.editSelection()
 				case "menu":  // up for a few seconds, for a screenshot
 					let menu = self.session?.statusItem.menu
 					let timer = Timer(timeInterval: 4, repeats: false) { _ in menu?.cancelTracking() }
@@ -322,7 +336,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				guard let controller else { return }
 				switch controller.state {
 				case .idle, .starting: break
-				case .listening, .typing, .thinking, .speaking: return  // never clobber a real session
+				case .listening, .typing, .thinking, .speaking, .rewriting: return  // never clobber a real session
 				}
 				let info = note.userInfo ?? [:]
 				let seconds =
@@ -378,7 +392,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				: ("Ready", "Press \(ShortcutState.shared.talkText) anywhere to talk", .green)
 		case .listening(.dictation):
 			(title, detail, color) = ("Dictating…", "Pasted where you're typing when it ends", .blue)
+		case .listening(.selection):
+			(title, detail, color) = ("Listening…", "Say what to do with the selected text", .blue)
 		case .listening: (title, detail, color) = ("Listening…", "Press Enter to send, Esc to cancel", .blue)
+		case .rewriting: (title, detail, color) = ("Writing…", "Press Esc to cancel", .purple)
 		case .typing: (title, detail, color) = ("Typing…", "Press Return to send, Esc to close", .blue)
 		case .thinking:
 			(title, detail, color) = (
@@ -440,11 +457,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		// Primary action adapts to the state
 		let (primaryTitle, primarySymbol): (String, String)
 		switch controller.state {
-		case .listening(.dictation): (primaryTitle, primarySymbol) = ("Talk to Bol Instead", "mic")
+		case .listening(.dictation), .listening(.selection):
+			(primaryTitle, primarySymbol) = ("Talk to Bol Instead", "mic")
 		case .listening: (primaryTitle, primarySymbol) = ("Send Now", "arrow.up.circle")
 		case .speaking: (primaryTitle, primarySymbol) = ("Interrupt and Talk", "mic")
 		case .thinking: (primaryTitle, primarySymbol) = ("Add to Current Task", "plus.bubble")
-		case .starting, .idle, .typing: (primaryTitle, primarySymbol) = ("Talk to Bol", "mic")
+		case .starting, .idle, .typing, .rewriting: (primaryTitle, primarySymbol) = ("Talk to Bol", "mic")
 		}
 		let primary = item(
 			title: primaryTitle, action: #selector(talkNow), shortcut: config.shortcuts.talk, symbol: primarySymbol)
@@ -455,10 +473,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			symbol: "keyboard")
 		type.isEnabled = controller.state != .starting
 		menu.addItem(type)
+		let edit = item(
+			title: "Work on Selected Text", action: #selector(editSelection), shortcut: config.shortcuts.editSelection,
+			symbol: ShortcutAction.editSelection.icon)
+		edit.isEnabled = controller.state != .starting
+		edit.toolTip = "Select text in any app, then say what to do with it: “make this shorter”, “translate to Hindi”"
+		menu.addItem(edit)
 
 		let stop = item(title: "Stop", action: #selector(stop), symbol: "stop.circle")
 		switch controller.state {
-		case .listening, .thinking, .speaking: stop.isEnabled = true
+		case .listening, .thinking, .speaking, .rewriting: stop.isEnabled = true
 		case .starting, .idle, .typing: stop.isEnabled = false
 		}
 		menu.addItem(stop)
@@ -605,6 +629,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		guard let jobs = sender.representedObject as? [String] else { return }
 		session?.controller.stopTasks(jobs: jobs)
 	}
+	@objc private func editSelection() { session?.controller.editSelection() }
 	@objc private func pasteLastDictation() { session?.controller.pasteLastDictation() }
 
 	// Switches go through the settings model, so the window, config and controller stay in sync.

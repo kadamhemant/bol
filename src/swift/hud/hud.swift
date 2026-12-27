@@ -14,6 +14,7 @@ enum HUDPhase: String, Equatable {
 	case looking  // the agent is taking a screenshot
 	case speaking  // reading the reply aloud
 	case replied  // reply on screen, done speaking (or silent mode)
+	case result  // text Bol wrote but couldn't put where it belongs, to copy
 	case notice  // short info toast ("Stopped", "Silent mode on"…)
 	case error
 	case dropZone  // files are being dragged while the bar was hidden: it shows itself as a drop target
@@ -21,7 +22,7 @@ enum HUDPhase: String, Equatable {
 	/// Replies, notices and errors hide on their own timer.
 	var isSelfDismissing: Bool {
 		switch self {
-		case .replied, .notice, .error: return true
+		case .replied, .result, .notice, .error: return true
 		case .listening, .typing, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
 			return false
 		}
@@ -220,6 +221,7 @@ private struct BarBackground: View {
 		case .error: return .red
 		case .notice: return .white.opacity(0.4)
 		case .listening, .typing, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .replied,
+			.result,
 			.dropZone:
 			return Brand.pink
 		}
@@ -235,7 +237,7 @@ private struct GlowBorder: View {
 		switch model.phase {
 		case .error:
 			shape.strokeBorder(Color.red.opacity(0.5), lineWidth: 1.2)
-		case .notice, .replied, .typing:
+		case .notice, .replied, .result, .typing:
 			shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
 		case .listening, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
 			TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !model.isVisible || isReducingMotion)) { ctx in
@@ -262,7 +264,7 @@ private struct GlowBorder: View {
 		case .speaking: return (90, 0.30, 0.6)
 		case .thinking, .transcribing: return (40, 0.30, 0)
 		case .looking: return (120, 0.55, 0)
-		case .replied, .notice, .error, .typing: return (40, 0.25, 0)
+		case .replied, .result, .notice, .error, .typing: return (40, 0.25, 0)
 		case .dropZone: return (60, 0.45, 0)
 		}
 	}
@@ -271,7 +273,7 @@ private struct GlowBorder: View {
 		switch model.phase {
 		case .listening, .followUp, .dictating: return model.inputLevel()
 		case .speaking: return model.outputLevel()
-		case .typing, .transcribing, .thinking, .looking, .replied, .notice, .error, .dropZone: return 0
+		case .typing, .transcribing, .thinking, .looking, .replied, .result, .notice, .error, .dropZone: return 0
 		}
 	}
 }
@@ -298,6 +300,7 @@ private struct Visual: View {
 		case .speaking: return "out"
 		case .thinking, .transcribing: return "think"
 		case .replied: return "rest"
+		case .result: return "result"
 		case .looking: return "eye"
 		case .notice: return "notice-\(model.noticeIcon)"
 		case .error: return "error"
@@ -317,6 +320,8 @@ private struct Visual: View {
 			VoiceBars(mode: .rest, level: { 0 }, isPaused: true)
 		case .typing:
 			symbol(name: "keyboard", color: .white.opacity(0.85), isPulsing: false)
+		case .result:
+			symbol(name: "text.quote", color: .white.opacity(0.85), isPulsing: false)
 		case .looking:
 			symbol(name: "eye", color: Brand.pink, isPulsing: true)
 		case .notice:
@@ -426,7 +431,7 @@ private struct BarContent: View {
 
 	private var isShowingTasks: Bool {
 		switch model.phase {
-		case .listening, .typing, .followUp, .thinking, .looking, .speaking, .replied, .notice: return true
+		case .listening, .typing, .followUp, .thinking, .looking, .speaking, .replied, .result, .notice: return true
 		case .dictating, .transcribing, .error, .dropZone: return false
 		}
 	}
@@ -440,9 +445,20 @@ private struct BarContent: View {
 		case .typing:
 			TypedField(model: model)
 		case .listening:
+			if !model.context.isEmpty {
+				// The text you selected, so you see that Bol has the right one.
+				HStack(spacing: 7) {
+					Capsule().fill(Color.white.opacity(0.25)).frame(width: 2, height: 14)
+					Text(model.context).font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.5))
+						.lineLimit(1).truncationMode(.tail)
+				}
+			}
 			if model.text.isEmpty {
 				Text(
-					model.attachments.isEmpty ? "Go ahead, I'm listening" : "Say what to do with it, or press ↩ to send"
+					!model.context.isEmpty
+						? "Say what to do with it, or ask about it"
+						: model.attachments.isEmpty
+							? "Go ahead, I'm listening" : "Say what to do with it, or press ↩ to send"
 				)
 				.font(.system(size: 15)).foregroundStyle(.white.opacity(0.38))
 			} else {
@@ -486,6 +502,14 @@ private struct BarContent: View {
 					.lineLimit(1).truncationMode(.tail)
 			}
 			ReplyBody(text: model.text, maxHeight: ReplyBody.maxHeight)
+		case .result:
+			if !model.context.isEmpty {
+				Text("“\(model.context)”")
+					.font(.system(size: 12)).foregroundStyle(.white.opacity(0.4))
+					.lineLimit(1).truncationMode(.tail)
+			}
+			ReplyBody(text: model.text, maxHeight: 260, isVerbatim: true)
+			CopyResultButton(model: model)
 		case .notice:
 			if !model.text.isEmpty {
 				Text(model.text)
@@ -571,7 +595,7 @@ private struct StatusRow: View {
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.red.opacity(0.95))
 		case .notice:
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
-		case .listening, .typing, .followUp, .dictating, .speaking, .replied, .dropZone:
+		case .listening, .typing, .followUp, .dictating, .speaking, .replied, .result, .dropZone:
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white.opacity(0.62))
 		}
 	}
@@ -650,6 +674,8 @@ private struct ReplyBody: View {
 	let maxHeight: CGFloat
 	var fontSize: CGFloat = 15.5
 	var opacity: Double = 0.95
+	/// Shown exactly as it will be copied, without reading Markdown into it.
+	var isVerbatim = false
 	@State private var contentHeight: CGFloat = 0
 
 	var body: some View {
@@ -680,7 +706,12 @@ private struct ReplyBody: View {
 
 	private func content(paragraphs: [String]) -> some View {
 		VStack(alignment: .leading, spacing: 9) {
-			ForEach(Array(paragraphs.enumerated()), id: \.offset) { _, paragraph in
+			if isVerbatim {
+				Text(verbatim: text)
+					.font(.system(size: fontSize)).foregroundStyle(.white.opacity(opacity))
+					.lineSpacing(3).fixedSize(horizontal: false, vertical: true)
+			}
+			ForEach(Array((isVerbatim ? [] : paragraphs).enumerated()), id: \.offset) { _, paragraph in
 				VStack(alignment: .leading, spacing: 4) {
 					ForEach(Array(ReplyFormat.blocks(paragraph: paragraph).enumerated()), id: \.offset) { _, block in
 						switch block {
@@ -858,6 +889,8 @@ private struct TrailingAccessory: View {
 					KeyHint(keys: reply.glyphs, label: "reply")
 				}
 				KeyHint(keys: [.escape], label: "close")
+			case .result:
+				KeyHint(keys: [.escape], label: "close")
 			case .notice, .error, .dropZone:
 				EmptyView()
 			}
@@ -882,6 +915,31 @@ private struct TrailingAccessory: View {
 
 	private var isBusy: Bool {
 		[.thinking, .looking, .transcribing, .speaking, .followUp].contains(model.phase)
+	}
+}
+
+/// Puts the result on the clipboard, for you to paste where you want it.
+private struct CopyResultButton: View {
+	@ObservedObject var model: HUDModel
+	@State private var hasCopied = false
+
+	var body: some View {
+		Button {
+			Paster.copy(text: model.text)
+			hasCopied = true
+			DispatchQueue.main.asyncAfter(deadline: .now() + 0.9) {
+				hasCopied = false
+				model.onClose()
+			}
+		} label: {
+			Label(hasCopied ? "Copied" : "Copy", systemImage: hasCopied ? "checkmark" : "doc.on.doc")
+				.font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white.opacity(0.92))
+				.padding(.horizontal, 12).padding(.vertical, 6)
+				.background(Capsule().fill(Color.white.opacity(0.16)))
+				.contentShape(Capsule())
+		}
+		.buttonStyle(.plain)
+		.padding(.top, 2)
 	}
 }
 
@@ -995,7 +1053,8 @@ private struct ShimmerText: View {
 private struct DismissProgress: View {
 	@ObservedObject var model: HUDModel
 	var body: some View {
-		if let deadline = model.deadline, [.notice, .error, .replied].contains(model.phase), !model.isHovering {
+		if let deadline = model.deadline, [.notice, .error, .replied, .result].contains(model.phase), !model.isHovering
+		{
 			TimelineView(.animation(minimumInterval: 1.0 / 30)) { ctx in
 				let remaining = max(0, min(1, deadline.timeIntervalSince(ctx.date) / max(0.1, model.deadlineTotal)))
 				GeometryReader { g in
@@ -1080,8 +1139,10 @@ final class HUD {
 
 	// MARK: Phases
 
-	func listening(status: String = "Listening") {
-		set(phase: .listening, status: status, text: "", context: "")
+	/// `selection`: the text you selected, when you're saying what to do with it.
+	func listening(status: String = "Listening", selection: String = "") {
+		let line = selection.split(whereSeparator: \.isWhitespace).prefix(40).joined(separator: " ")
+		set(phase: .listening, status: status, text: "", context: line)
 		model.deadline = nil
 	}
 
@@ -1139,8 +1200,8 @@ final class HUD {
 	}
 
 	/// Speech-to-text is finishing; `text` is what was heard so far (streaming providers).
-	func transcribing(text: String = "") {
-		set(phase: .transcribing, status: "Transcribing", text: text, context: "")
+	func transcribing(text: String = "", status: String = "Transcribing") {
+		set(phase: .transcribing, status: status, text: text, context: "")
 		resetWork()
 	}
 
@@ -1181,6 +1242,12 @@ final class HUD {
 	/// Reply stays on screen (after speaking, or in silent mode).
 	func replied(reply: String, prompt: String, hideAfter: TimeInterval) {
 		set(phase: .replied, status: "Bol", text: reply, context: prompt)
+		hide(after: hideAfter)
+	}
+
+	/// Text that couldn't be put where it belongs, with Copy.
+	func result(text: String, prompt: String, title: String, hideAfter: TimeInterval) {
+		set(phase: .result, status: title, text: text, context: prompt)
 		hide(after: hideAfter)
 	}
 
@@ -1227,6 +1294,7 @@ final class HUD {
 				looking(reason: step)
 			case .speaking: speaking(reply: text, prompt: context)
 			case .replied: replied(reply: text, prompt: context, hideAfter: seconds)
+			case .result: result(text: text, prompt: context, title: status ?? "Here it is", hideAfter: seconds)
 			case .notice: notice(title: status ?? "Notice", detail: text, hideAfter: seconds)
 			case .error: error(title: status ?? "Something went wrong", detail: text, hideAfter: seconds)
 			case .dropZone: set(phase: .dropZone, status: "Bol", text: "", context: "")
@@ -1266,7 +1334,7 @@ final class HUD {
 		orderOutWork?.cancel()
 		orderOutWork = nil
 		switch model.phase {
-		case .followUp, .notice, .error, .replied: break  // these keep their countdown
+		case .followUp, .notice, .error, .replied, .result: break  // these keep their countdown
 		case .listening, .typing, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
 			model.deadline = nil
 		}
@@ -1351,7 +1419,9 @@ final class HUD {
 			guard hasFiles else { return }
 			isWatchingDrag = true
 			model.isDragActive = true
-			if !model.isVisible || !panel.isVisible || (model.phase.isSelfDismissing && model.phase != .replied) {
+			if !model.isVisible || !panel.isVisible
+				|| (model.phase.isSelfDismissing && ![.replied, .result].contains(model.phase))
+			{
 				set(phase: .dropZone, status: "Bol", text: "", context: "")
 			} else {
 				present()  // keeps a reply from timing out mid-drag, and tracks the pointer

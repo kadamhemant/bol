@@ -36,6 +36,27 @@ enum HUDPreview {
 				}
 			),
 			(
+				"2b-selection",
+				{ m in
+					m.phase = .listening
+					m.status = "Selected in Mail"
+					m.context =
+						"Hi team, I wanted to follow up on the discussion we had last Thursday about the new flow."
+				}
+			),
+			(
+				"2c-selection-result",
+				{ m in
+					m.phase = .result
+					m.status = "Your selection changed, so nothing was replaced"
+					m.context = "make this shorter"
+					m.text =
+						"Hi team, following up on Thursday: let's try the *three-step* version for two weeks.\n\n- Hemant"
+					m.deadline = Date().addingTimeInterval(20)
+					m.deadlineTotal = 25
+				}
+			),
+			(
 				"3-thinking",
 				{ m in
 					m.phase = .thinking

@@ -31,7 +31,8 @@ struct OpenAISpeechToText: SpeechToTextProvider {
 		].map { SelectOption(id: $0.0, title: $0.1, subtitle: $0.0.uppercased()) }
 
 	func makeSession(config: Config) -> SpeechToTextSession {
-		OpenAISpeechToTextSession(apiKey: config.apiKeys[.openai], settings: config.speechToText.openai)
+		OpenAISpeechToTextSession(
+			apiKey: config.apiKeys[.openai], settings: config.speechToText.openai, words: config.dictation.words)
 	}
 
 	@MainActor func settingsSection(model: SettingsModel) -> AnyView {
@@ -70,15 +71,17 @@ final class OpenAISpeechToTextSession: SpeechToTextSession {
 
 	private let apiKey: String?
 	private let settings: OpenAISpeechToText.Settings
+	private let words: [String]
 	/// Guarded by `lock`: audio arrives on the audio queue.
 	private var pcm = Data()
 	private var isFlushed = false
 	private let lock = NSLock()
 	private var upload: Task<Void, Never>?
 
-	init(apiKey: String?, settings: OpenAISpeechToText.Settings) {
+	init(apiKey: String?, settings: OpenAISpeechToText.Settings, words: [String]) {
 		self.apiKey = apiKey
 		self.settings = settings
+		self.words = words
 	}
 
 	func start(claudeToken: String?) {}
@@ -143,7 +146,7 @@ final class OpenAISpeechToTextSession: SpeechToTextSession {
 		field(name: "model", value: settings.model)
 		field(name: "response_format", value: "json")
 		if let language = settings.language { field(name: "language", value: language) }
-		field(name: "prompt", value: Constants.speechKeyterms.joined(separator: ", "))
+		field(name: "prompt", value: SpokenWords.hint(words: words, separator: ", ", isASCIIOnly: false))
 		body.append(
 			Data(
 				"--\(boundary)\r\nContent-Disposition: form-data; name=\"file\"; filename=\"speech.wav\"\r\nContent-Type: audio/wav\r\n\r\n"
