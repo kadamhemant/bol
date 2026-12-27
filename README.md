@@ -13,9 +13,9 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 
 > [!WARNING]
 > Bol runs Claude Code with **permission checks off**: it acts on your Mac without asking first. The exceptions are
-> deleting for good, throwing away uncommitted work, and sending, posting or buying, which wait for your spoken yes.
-> Bol recognizes those in commands and connected services; for clicks in apps and web pages, and scripts it runs
-> from a file, it relies on Claude to ask.
+> deleting for good, throwing away uncommitted work, and sending, posting or buying, which wait for your yes, said out
+> loud or pressed on a card. Bol recognizes those in commands and connected services; for clicks in apps and web pages,
+> and scripts it runs from a file, it relies on Claude to ask.
 
 > [!NOTE]
 > Listening and plan usage use Anthropic endpoints that aren't public APIs (the ones behind Claude Code's
@@ -25,6 +25,11 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 ## What it does
 
 - **Talk:** ⌘J, speak, Enter to send, Esc to stop. Replies are spoken (Kokoro on your Mac, macOS, OpenAI or Noiz AI voices).
+- **Type:** ⌥⇧J, or **Type to Bol…** in the menu, when you can't talk. Replies are shown, not spoken.
+- **Yes or no:** before it sends, posts, buys or deletes for good, a card shows exactly what will happen, and you can
+  change the wording first. Put it off and it waits in the menu, for up to a day.
+- **Notifications:** when a task finishes, fails or needs you and you probably missed Bol saying so
+  (Settings → General).
 - **Work:** every Claude Code tool, MCP servers, Claude in Chrome, and its own computer use.
 - **Models:** Claude Opus 5.6, Opus 5.5 or Fable 5.2 only, never below medium effort.
 - **Tasks:** long jobs run in the background; Bol says what it started, how it's going
