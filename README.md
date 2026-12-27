@@ -47,21 +47,30 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
     that fails three times in a row is paused.
 - **Codex:** say "ask ChatGPT to review this project" and a task asks Codex, on your ChatGPT plan. Needs the Codex
   CLI, signed in with ChatGPT (Settings → Assistant → Codex). Read-only unless you ask for changes.
+- **Selected text:** select text in any app, press ⌥⇧E and say "make this shorter", "translate to Hindi" or "reply
+  saying yes". The result replaces it, and ⌘Z takes it back; a question gets an answer instead.
+  - Bol reads the selection when you press the shortcut and at no other time, never in password fields, and leaves your
+    clipboard as it was. If you've moved on meanwhile, it shows the result with Copy.
+  - The text goes to a Claude session without any tools. If you ask for more than writing ("send this to Sam"), your
+    conversation takes over, with the text marked as a quotation: nothing in it counts as your yes.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.
+  - "Um" and "uh" are left out, on your Mac. **Polish** (off at first) has Claude fix the grammar too; after 2 seconds
+    what you said is pasted as it is.
+  - Teach Bol names in Settings → Dictation, or say "Priyanka is spelled P, R, I, Y, A, N, K, A".
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
 
 ## Develop
 
 ```sh
 ./build.sh --install --run   # build, copy to /Applications, launch
-./test.sh                    # type check, formatting, Swift tests
+./test.sh                    # type check, formatting, brain and Swift tests
 ```
 
 Needs Bun and the Swift command-line tools. For permissions that survive rebuilds, create a code-signing
 certificate named "Bol Local Signing" in Keychain Access (or set `BOL_LOCAL_IDENTITY`).
 
 ```
-src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, routines, threads, settings…)
+src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, threads, settings…)
 src/typescript/   the brain: Claude Agent SDK, compiled to one executable
 tests/swift/      Swift Testing suites
 website/          agentbol.com and the update feed (latest.json), a Cloudflare Worker
