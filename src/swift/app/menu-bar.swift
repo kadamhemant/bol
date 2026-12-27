@@ -6,7 +6,7 @@ import SwiftUI
 enum BarsIcon {
 	static let idle: [CGFloat] = [0.32, 0.62, 1.0, 0.62, 0.32]
 
-	static func image(heights: [CGFloat], isDimmed: Bool = false) -> NSImage {
+	static func image(heights: [CGFloat], isDimmed: Bool = false, isMicOpen: Bool = false) -> NSImage {
 		let size = NSSize(width: 18, height: 16)
 		let img = NSImage(size: size, flipped: false) { rect in
 			let barW: CGFloat = 2.2
@@ -20,6 +20,8 @@ enum BarsIcon {
 				NSBezierPath(roundedRect: r, xRadius: barW / 2, yRadius: barW / 2).fill()
 				x += barW + gap
 			}
+			// The mic is open though Bol isn't waiting for you to talk: a dot in the corner.
+			if isMicOpen { NSBezierPath(ovalIn: NSRect(x: 13.5, y: 11.5, width: 4.5, height: 4.5)).fill() }
 			return true
 		}
 		img.isTemplate = true
@@ -35,6 +37,8 @@ final class MenuBarIcon {
 	private var phase: Double = 0
 	private var smoothed: [CGFloat] = BarsIcon.idle
 	private let level: () -> Float
+	/// Bol speaks with the mic open, so you can interrupt it.
+	var isListeningWhileSpeaking: () -> Bool = { false }
 
 	init(button: NSStatusBarButton?, level: @escaping () -> Float) {
 		self.button = button
@@ -104,7 +108,7 @@ final class MenuBarIcon {
 			let target = frame(Date().timeIntervalSince(start))
 			// Ease toward the target so motion looks smooth rather than jittery.
 			self.smoothed = zip(self.smoothed, target).map { $0 + ($1 - $0) * 0.45 }
-			self.button?.image = BarsIcon.image(heights: self.smoothed)
+			self.button?.image = BarsIcon.image(heights: self.smoothed, isMicOpen: self.isListeningWhileSpeaking())
 		}
 		RunLoop.main.add(timer, forMode: .common)  // keep animating while the menu is open
 		self.timer = timer

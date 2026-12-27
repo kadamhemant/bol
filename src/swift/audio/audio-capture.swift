@@ -1,3 +1,4 @@
+import AVFAudio
 import AudioToolbox
 import CoreAudio
 import Foundation
@@ -50,6 +51,10 @@ final class AudioCapture {
 	private var queue: AudioQueueRef?
 	/// The queue whose buffers may be read. It is cleared under `lock` before that queue is disposed, which frees them.
 	private var liveQueue: AudioQueueRef?
+	#if BOL_HANDS_FREE
+		/// When the audio being handed to `onPCM16k` began, in seconds on the Mac's audio clock. Only read there.
+		private(set) var capturedAt = 0.0
+	#endif
 	private let lock = NSLock()
 
 	deinit {
@@ -169,7 +174,14 @@ final class AudioCapture {
 			mFramesPerPacket: 1, mBytesPerFrame: 2, mChannelsPerFrame: 1, mBitsPerChannel: 16, mReserved: 0)
 		var created: AudioQueueRef?
 		let status = AudioQueueNewInputWithDispatchQueue(&created, &format, 0, delivery) {
-			[weak self] source, buffer, _, _, _ in
+			[weak self] source, buffer, start, _, _ in
+			#if BOL_HANDS_FREE
+				let seconds = Double(buffer.pointee.mAudioDataByteSize) / Double(Constants.micBytesPerSecond)
+				self?.capturedAt =
+					start.pointee.mFlags.contains(.hostTimeValid)
+					? AVAudioTime.seconds(forHostTime: start.pointee.mHostTime)
+					: AVAudioTime.seconds(forHostTime: mach_absolute_time()) - seconds
+			#endif
 			self?.deliver(buffer: buffer, from: source)
 		}
 		try Self.check(call: "AudioQueueNewInput", status: status)

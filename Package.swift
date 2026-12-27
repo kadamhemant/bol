@@ -1,5 +1,10 @@
 // swift-tools-version:5.9
+import Foundation
 import PackageDescription
+
+// A trial that isn't in normal or release builds: interrupting Bol by talking (src/swift/audio/hands-free.swift).
+let isHandsFree = ProcessInfo.processInfo.environment["BOL_HANDS_FREE"] == "1"
+let trial: [SwiftSetting] = isHandsFree ? [.define("BOL_HANDS_FREE")] : []
 
 let package = Package(
 	name: "Bol",
@@ -13,12 +18,13 @@ let package = Package(
 			name: "Bol",
 			dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
 			path: "src/swift",
+			swiftSettings: trial,
 			linkerSettings: [
 				.linkedFramework("AppKit"),
 				.linkedFramework("AVFoundation"),
 				.linkedFramework("ServiceManagement"),
 			]
 		),
-		.testTarget(name: "BolTests", dependencies: ["Bol"], path: "tests/swift"),
+		.testTarget(name: "BolTests", dependencies: ["Bol"], path: "tests/swift", swiftSettings: trial),
 	]
 )

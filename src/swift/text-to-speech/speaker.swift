@@ -38,13 +38,21 @@ final class Speaker {
 	/// Loudness of what Bol is saying right now (0...1), for the voice visualizer.
 	private(set) var level: Float = 0
 
+	#if BOL_HANDS_FREE
+		/// What's playing, for the echo remover. Called on the player's thread.
+		var onPlayed: ((AVAudioPCMBuffer, AVAudioTime) -> Void)?
+	#endif
+
 	var isSpeaking: Bool { utterance != nil }
 
 	init() {
 		engine.attach(player)
 		engine.connect(player, to: engine.mainMixerNode, format: format)
 		// Measure the output so the HUD's bars move with Bol's actual voice.
-		engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, _ in
+		engine.mainMixerNode.installTap(onBus: 0, bufferSize: 1024, format: nil) { [weak self] buffer, time in
+			#if BOL_HANDS_FREE
+				self?.onPlayed?(buffer, time)
+			#endif
 			if let level = PCM.level(buffer: buffer, gain: 5) { self?.level = level }
 		}
 	}

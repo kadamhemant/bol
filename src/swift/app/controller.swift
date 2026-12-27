@@ -47,6 +47,15 @@ final class Controller {
 		/// Reading a reply aloud; `then` is what to listen for afterwards.
 		case speaking(then: ListenMode?)
 
+		/// `isInterruptible`: Bol may listen for you while it speaks (a trial, see hands-free.swift; false without it).
+		func needsMic(isInterruptible: Bool) -> Bool {
+			switch self {
+			case .listening: return true
+			case .speaking: return isInterruptible
+			case .starting, .idle, .typing, .thinking, .rewriting: return false
+			}
+		}
+
 		enum Dismissal { case cancelListening, closeTyping, cancelRewrite, stop, hide }
 
 		var dismissal: Dismissal {
@@ -70,6 +79,8 @@ final class Controller {
 	private final class Listening {
 		let mode: ListenMode
 		let session: SpeechToTextSession
+		/// Nobody pressed a key to start it, so it may not be you talking.
+		let isHandsFree: Bool
 		let startedAt = Date()
 		var lastChangeAt = Date()
 		var segments: [String] = []
@@ -84,9 +95,10 @@ final class Controller {
 		var isRevealed = true
 		var tick: Timer?
 
-		init(mode: ListenMode, session: SpeechToTextSession) {
+		init(mode: ListenMode, session: SpeechToTextSession, isHandsFree: Bool) {
 			self.mode = mode
 			self.session = session
+			self.isHandsFree = isHandsFree
 		}
 
 		var rawText: String {
@@ -298,6 +310,10 @@ final class Controller {
 	private var ring = Data()
 	private let ringCapacity = Int(Constants.micRingBufferSeconds) * Constants.micBytesPerSecond
 	private var audioTarget: SpeechToTextSession?
+	#if BOL_HANDS_FREE
+		private let handsFree = HandsFree.shared
+		private var handsFreeCheck: Timer?
+	#endif
 
 	init(config: Config) {
 		self.config = config
@@ -336,12 +352,21 @@ final class Controller {
 		hasStarted = true
 		audio.onPCM16k = { [weak self] data in
 			guard let self else { return }
+			#if BOL_HANDS_FREE
+				let capturedAt = self.audio.capturedAt
+			#endif
 			self.audioQueue.async {
+				#if BOL_HANDS_FREE
+					self.handsFree.hear(pcm: data, at: capturedAt)
+				#endif
 				self.ring.append(data)
 				if self.ring.count > self.ringCapacity { self.ring.removeFirst(self.ring.count - self.ringCapacity) }
 				self.audioTarget?.send(pcm: data)
 			}
 		}
+		#if BOL_HANDS_FREE
+			startHandsFree()
+		#endif
 		audio.onError = { [weak self] error in self?.micFailed(error: error) }
 		brain.onEvent = { [weak self] event in self?.handleBrain(event: event) }
 		dictationKeys.onOutput = { [weak self] output in self?.handleDictation(output: output) }
@@ -582,7 +607,7 @@ final class Controller {
 	/// Sends what you said to the thread, with any dropped files. Unless you asked Bol to stay with you, it
 	/// works out of sight and comes back when it's done or has a question.
 	private func sendToThread(
-		text: String, isShown: Bool, isTyped: Bool = false, selection: TextSelection? = nil
+		text: String, isShown: Bool, isTyped: Bool = false, selection: TextSelection? = nil, isHandsFree: Bool = false
 	) {
 		if !isTyped { NSSound(named: "Pop")?.play() }
 		let files = pendingFiles
@@ -600,7 +625,9 @@ final class Controller {
 			if !isTyped { acknowledgeIfSlow(seq: requestSeq) }
 		}
 		// A launch failure can call handleBrain synchronously. Set up the UI before sending.
-		brain.say(text: Self.message(text: text, files: files), seq: requestSeq, selection: selection)
+		brain.say(
+			text: Self.message(text: text, files: files), seq: requestSeq, selection: selection,
+			isHandsFree: isHandsFree)
 		onStateChange?()
 	}
 
@@ -665,6 +692,10 @@ final class Controller {
 		updateDucking()
 		if hasStarted {
 			applyDictation(settings: newConfig.dictation)
+			#if BOL_HANDS_FREE
+				if newConfig.handsFree.isInterruptEnabled { handsFree.prepare() }
+				updateMic()
+			#endif
 			TextToSpeechProviders.warmUp(config: newConfig)
 		}
 	}
@@ -849,10 +880,11 @@ final class Controller {
 	// MARK: Microphone lifecycle
 
 	private var isMicNeeded: Bool {
-		switch state {
-		case .listening: return true
-		case .starting, .idle, .typing, .thinking, .rewriting, .speaking: return false
-		}
+		#if BOL_HANDS_FREE
+			return state.needsMic(isInterruptible: isInterruptible)
+		#else
+			return state.needsMic(isInterruptible: false)
+		#endif
 	}
 
 	private func applyDucking(config: Config) {
@@ -885,7 +917,59 @@ final class Controller {
 			audio.stop()
 			Log.info(message: "audio: mic released")
 		}
+		#if BOL_HANDS_FREE
+			updateInterrupting()
+		#endif
 	}
+
+	#if BOL_HANDS_FREE
+		/// The mic is open while Bol speaks, for you to talk over it.
+		var isListeningForInterruption: Bool { handsFree.isListening }
+
+		private var isInterruptible: Bool {
+			guard case .speaking = state, config.handsFree.isInterruptEnabled else { return false }
+			return HandsFreeConditions.now(isReady: handsFree.model == .ready).allow(settings: config.handsFree)
+		}
+
+		private func startHandsFree() {
+			speaker.onPlayed = { [handsFree] buffer, time in handsFree.played(buffer: buffer, at: time) }
+			handsFree.onInterrupt = { [weak self] in self?.interrupted() }
+			if config.handsFree.isInterruptEnabled { handsFree.prepare() }
+		}
+
+		private func updateInterrupting() {
+			if case .speaking = state, audio.isRunning {
+				handsFree.begin(isOnlyMeasuring: config.handsFree.isOnlyMeasuring)
+			} else {
+				handsFree.end()
+			}
+			guard case .speaking = state, config.handsFree.isInterruptEnabled else {
+				handsFreeCheck?.invalidate()
+				handsFreeCheck = nil
+				return
+			}
+			// The screen may lock, or a call may start, while Bol speaks.
+			guard handsFreeCheck == nil else { return }
+			handsFreeCheck = Timer.scheduledTimer(
+				withTimeInterval: HandsFreeTuning.recheckSeconds, repeats: true
+			) { [weak self] _ in
+				self?.updateMic()
+				self?.onStateChange?()
+			}
+		}
+
+		/// You talked over Bol: it goes quiet and listens, as for a follow-up. Nothing goes to Bol until you press Return.
+		private func interrupted() {
+			guard case .speaking = state else { return }
+			Log.info(message: "hands-free: interrupted")
+			let lead = audioQueue.sync {
+				ring = handsFree.takeLead()
+				return Double(ring.count) / Double(Constants.micBytesPerSecond)
+			}
+			stopSpeaking()
+			beginListening(mode: .followUp, isHandsFree: true, leadSeconds: lead)
+		}
+	#endif
 
 	/// The mic didn't open (or stopped working): stop listening and say why.
 	private func micFailed(error: Error) {
@@ -898,11 +982,12 @@ final class Controller {
 
 	// MARK: Listening
 
-	private func beginListening(mode: ListenMode) {
+	/// `isHandsFree`: no key press started it. `leadSeconds` of what was said before now are in the ring buffer.
+	private func beginListening(mode: ListenMode, isHandsFree: Bool = false, leadSeconds: Double = 0) {
 		endListeningSession()
 		let provider = SpeechToTextProviders.active(config: config)
 		let session = provider.makeSession(config: config)
-		let current = Listening(mode: mode, session: session)
+		let current = Listening(mode: mode, session: session, isHandsFree: isHandsFree)
 		if case .dictation = mode { current.isRevealed = false }
 		listening = current
 		hud.model.attachments = pendingFiles
@@ -976,7 +1061,10 @@ final class Controller {
 			self.audioQueue.async {
 				// Send what was captured while connecting.
 				let elapsed =
-					Int(Date().timeIntervalSince(current.startedAt) * Double(Constants.micBytesPerSecond)) & ~1
+					Int(
+						(Date().timeIntervalSince(current.startedAt) + leadSeconds)
+							* Double(Constants.micBytesPerSecond))
+					& ~1
 				let bytes = min(self.ring.count, elapsed)
 				if bytes > 0 { session.send(pcm: self.ring.suffix(bytes)) }
 				self.audioTarget = session
@@ -1017,7 +1105,13 @@ final class Controller {
 			}
 			goIdle()
 		} else if Date().timeIntervalSince(current.startedAt) > Constants.maxUtteranceSeconds {
-			finishListening()
+			if current.isHandsFree {
+				// Nobody pressed a key, at the start or now: that isn't sent.
+				abortListening()
+				goIdle()
+			} else {
+				finishListening()
+			}
 		}
 	}
 
@@ -1039,7 +1133,7 @@ final class Controller {
 		current.session.onFinished = { [weak self, weak current] in
 			guard let self, let current, current === self.listening else { return }
 			self.listening = nil
-			self.handleUtterance(text: current.commandText, mode: current.mode)
+			self.handleUtterance(text: current.commandText, mode: current.mode, isHandsFree: current.isHandsFree)
 			if current.isContinuingThread { self.listenInContinuedThread() }
 		}
 		current.session.flush()
@@ -1064,7 +1158,7 @@ final class Controller {
 
 	// MARK: Commands
 
-	private func handleUtterance(text: String, mode: ListenMode) {
+	private func handleUtterance(text: String, mode: ListenMode, isHandsFree: Bool) {
 		Log.info(message: "heard [\(mode)]: \(Log.size(of: text))")
 		switch mode {
 		case .dictation(let app):
@@ -1086,12 +1180,12 @@ final class Controller {
 				}
 				return
 			}
-			handleRequest(text: text, isTyped: false)
+			handleRequest(text: text, isTyped: false, isHandsFree: isHandsFree)
 		}
 	}
 
 	/// What you said or typed to Bol.
-	private func handleRequest(text: String, isTyped: Bool) {
+	private func handleRequest(text: String, isTyped: Bool, isHandsFree: Bool = false) {
 		if pendingFiles.isEmpty, let word = SpokenWords.spelled(in: text) {
 			onWordSpelled?(word)
 			hud.notice(title: "I'll spell it \(word)", icon: "character.book.closed", hideAfter: 2.2)
@@ -1109,9 +1203,11 @@ final class Controller {
 		}
 		// Bol works out of sight unless you ask it to stay with you.
 		if let request = Intent.foregroundRequest(text: text) {
-			sendToThread(text: request, isShown: true, isTyped: isTyped)
+			sendToThread(text: request, isShown: true, isTyped: isTyped, isHandsFree: isHandsFree)
 		} else {
-			sendToThread(text: Intent.backgroundRequest(text: text) ?? text, isShown: false, isTyped: isTyped)
+			sendToThread(
+				text: Intent.backgroundRequest(text: text) ?? text, isShown: false, isTyped: isTyped,
+				isHandsFree: isHandsFree)
 		}
 	}
 

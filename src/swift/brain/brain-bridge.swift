@@ -230,9 +230,12 @@ final class BrainBridge {
 
 	/// `seq` numbers the request, so a late `idle` for an earlier one can be told apart. `selection` is text you
 	/// selected and said this about: it travels apart from your words, so nothing in it can pass for them.
-	func say(text: String, seq: Int, selection: TextSelection? = nil) {
+	/// `isHandsFree`: Bol listened without a key press, so it can't be sure the words are yours, and they answer nothing.
+	func say(text: String, seq: Int, selection: TextSelection? = nil, isHandsFree: Bool = false) {
 		// A failed launch already reported its error. A failed write has no idle coming either.
-		if !send(command: .say(text: text, seq: seq, selection: selection?.text, app: selection?.place.app)),
+		if !send(
+			command: .say(
+				text: text, seq: seq, selection: selection?.text, app: selection?.place.app, isHandsFree: isHandsFree)),
 			process != nil
 		{
 			onEvent?(.result(text: "I couldn't send that request.", isError: true, job: nil, isDelegated: false))
@@ -305,7 +308,7 @@ final class BrainBridge {
 	enum RewriteMode: String, Encodable { case edit, polish }
 
 	enum Command: Encodable {
-		case say(text: String, seq: Int, selection: String? = nil, app: String? = nil)
+		case say(text: String, seq: Int, selection: String? = nil, app: String? = nil, isHandsFree: Bool = false)
 		case rewrite(id: String, mode: RewriteMode, text: String, instruction: String?, app: String?)
 		case prepareRewrite
 		case cancelRewrite(id: String)
@@ -326,18 +329,19 @@ final class BrainBridge {
 
 		private enum Key: String, CodingKey {
 			case type, text, job, jobs, seq, id, isError, images, sessionId, name, isByHand, isApproved, edits,
-				isAlways, action, key, percent, limit, selection, app, mode, instruction, isReplacing
+				isAlways, action, key, percent, limit, selection, app, mode, instruction, isReplacing, isHandsFree
 		}
 
 		func encode(to encoder: Encoder) throws {
 			var container = encoder.container(keyedBy: Key.self)
 			switch self {
-			case .say(let text, let seq, let selection, let app):
+			case .say(let text, let seq, let selection, let app, let isHandsFree):
 				try container.encode("say", forKey: .type)
 				try container.encode(text, forKey: .text)
 				try container.encode(seq, forKey: .seq)
 				try container.encodeIfPresent(selection, forKey: .selection)
 				try container.encodeIfPresent(app, forKey: .app)
+				if isHandsFree { try container.encode(true, forKey: .isHandsFree) }
 			case .rewrite(let id, let mode, let text, let instruction, let app):
 				try container.encode("rewrite", forKey: .type)
 				try container.encode(id, forKey: .id)

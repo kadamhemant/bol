@@ -7,6 +7,8 @@
 # BOL_UNIVERSAL=1 (arm64 + x86_64 app and brain, as release.sh builds; default: this Mac's architecture only),
 # BOL_DEV_HOOKS=1 (for tests and demo recordings: other programs can then give Bol requests as if the user had
 # spoken, so such a build goes to build/dev/Bol.app and can't be installed or signed for release).
+# BOL_HANDS_FREE=1 (a trial: interrupt Bol by talking, off until you turn it on in Settings → Listening; such a build
+# goes to build/hands-free/Bol.app and can't be installed or signed for release).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$PWD"
@@ -18,6 +20,10 @@ if [[ "${BOL_DEV_HOOKS:-0}" == 1 ]]; then
   APP="$ROOT/build/dev/Bol.app"
   # Its own build folder, so nothing compiled with the hooks can end up in a normal build.
   SWIFT_FLAGS=(--scratch-path "$ROOT/.build/dev-hooks" -Xswiftc -DBOL_DEV_HOOKS)
+fi
+if [[ "${BOL_HANDS_FREE:-0}" == 1 ]]; then
+  [[ -z "${BOL_SIGN_IDENTITY:-}" && $# == 0 && ${#SWIFT_FLAGS} == 0 ]] || { echo "✘ A build with BOL_HANDS_FREE can't be signed for release, installed or run from here, or have the developer hooks"; exit 1; }
+  APP="$ROOT/build/hands-free/Bol.app"  # Package.swift reads BOL_HANDS_FREE
 fi
 VERSION="${BOL_VERSION:-0.1.0}"
 BUILD="${BOL_BUILD:-1}"
@@ -63,6 +69,11 @@ lipo -create "${SLICES[@]}" -output "$BIN"
 # (By a long name: Swift packs strings of up to 15 characters into the code, where grep can't find them.)
 if [[ ${#SWIFT_FLAGS} == 0 ]] && LC_ALL=C grep -qa "com.agentbol.bol.say" "$BIN"; then
   echo "✘ The developer hooks are in a normal build"
+  exit 1
+fi
+
+if [[ "${BOL_HANDS_FREE:-0}" != 1 ]] && LC_ALL=C grep -qa "Speaking, and listening for you" "$BIN"; then
+  echo "✘ The hands-free trial is in a normal build"
   exit 1
 fi
 

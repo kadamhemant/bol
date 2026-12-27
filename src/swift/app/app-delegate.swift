@@ -70,6 +70,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
 		let statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
 		let icon = MenuBarIcon(button: statusItem.button) { [weak controller] in controller?.audio.level ?? 0 }
+		#if BOL_HANDS_FREE
+			icon.isListeningWhileSpeaking = { [weak controller] in controller?.isListeningForInterruption ?? false }
+		#endif
 		let menu = NSMenu()
 		menu.delegate = self
 		menu.autoenablesItems = false
@@ -406,6 +409,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			(title, detail, color) = (
 				"Working…", controller.activity.isEmpty ? "Thinking" : controller.activity, .purple
 			)
+		#if BOL_HANDS_FREE
+			case .speaking where controller.isListeningForInterruption:
+				(title, detail, color) = (
+					"Speaking, and listening for you…", "Talk to interrupt, or press Esc to stop", .teal
+				)
+		#endif
 		case .speaking: (title, detail, color) = ("Speaking…", "Press Esc to stop", .teal)
 		}
 		switch readiness {

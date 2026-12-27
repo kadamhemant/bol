@@ -32,6 +32,11 @@ struct Config: Codable, Equatable {
 	/// What `lower` takes other apps down to: a share of their volume.
 	var otherAudioLevel = 0.2
 
+	#if BOL_HANDS_FREE
+		/// The trial of interrupting Bol by talking.
+		var handsFree = HandsFreeSettings()
+	#endif
+
 	var isChromeEnabled = true
 	/// Tasks may ask Codex, on your ChatGPT plan, when you ask for it.
 	var isCodexEnabled = true
