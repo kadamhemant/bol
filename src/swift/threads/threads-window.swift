@@ -83,7 +83,8 @@ struct ThreadsView: View {
 			NewThreadButton(action: actions.newConversation).padding(.horizontal, 12).padding(.bottom, 8)
 			SearchField(text: $store.query, isFocused: $isSearchFocused).padding(.horizontal, 12).padding(.bottom, 6)
 			ScrollView {
-				LazyVStack(alignment: .leading, spacing: 1, pinnedViews: []) {
+				// Not lazy: a lazy stack stops redrawing a thread's rows once it moves to another section.
+				VStack(alignment: .leading, spacing: 1) {
 					ForEach(sections, id: \.0) { section, threads in
 						Text(section.title.uppercased())
 							.font(.system(size: 10, weight: .semibold)).tracking(0.5)
