@@ -52,7 +52,7 @@ export async function loadTaskRecords(): Promise<TaskRecord[]> {
 	return [...byId.values()]
 }
 
-const TaskStateSchema = z.object({
+export const TaskStateSchema = z.object({
 	taskId: z.string(),
 	name: z.string(),
 	threadId: z.string().nullable(),
@@ -65,6 +65,9 @@ const TaskStateSchema = z.object({
 	requests: z.array(z.string()),
 	/** How often it was picked up after a restart without finishing, so one that crashes Bol can't do so forever. */
 	resumes: z.number(),
+	/** Its plan, in order, and how many of those are finished. Files from before it had one lack both. */
+	steps: z.array(z.string()).default([]),
+	stepsDone: z.number().default(0),
 	at: z.string(),
 })
 export type TaskState = z.infer<typeof TaskStateSchema>
@@ -202,6 +205,27 @@ export function makeProgressTool({ onProgress }: { onProgress: (args: { text: st
 	)
 }
 
+const MAX_STEPS = 12
+
+/** A task's own tool: its plan, which the app shows as a progress bar and a checklist. */
+export function makeStepsTool({ onSteps }: { onSteps: (args: { steps: string[] | null; done: number }) => string }) {
+	return tool(
+		'update_steps',
+		'Show the user your plan as a checklist with a progress bar, and tick steps off as you finish them. Send `steps` the first time, and again only when the plan changes (finished steps stay first); otherwise send just `done`. ' +
+			"It's only shown, never read aloud. Call it in the same response as your next tool call, so it costs no extra time.",
+		{
+			steps: z
+				.array(z.string().trim().min(1).max(80))
+				.min(2)
+				.max(MAX_STEPS)
+				.optional()
+				.describe('The whole plan in order, 3-7 steps of 2-6 plain words each, e.g. "Compare prices"'),
+			done: z.number().int().min(0).describe('How many steps are finished, counted from the first'),
+		},
+		async ({ steps, done }) => asText(onSteps({ steps: steps ?? null, done })),
+	)
+}
+
 export const THREAD_TASK_PROMPT = `
 # Tasks
 You are the user's one long-running conversation, and you stay free for them. For anything that takes more than a few seconds or several steps (research, writing, coding, file work, operating apps or the browser), call start_task right away with a short spoken announcement, a short unique name and a self-contained brief: the task can't see this conversation, so include the user's words, every detail, path and preference it needs. The announcement is read aloud the moment you write it, so the user knows work is under way: say nothing before the call, and end the turn by repeating it word for word (it isn't read twice), unless there's something more to tell them. Answer quick questions and one-step actions yourself.
@@ -216,5 +240,7 @@ export function taskPrompt({ name }: { name: string }) {
 	return `
 # You are a task
 You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on. On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done. When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later.
+
+The user can look at how far along you are. If the work has three or more distinct stages (research, a document, a change to a project, anything likely to pass half a minute), call update_steps with your plan alongside your first tool call, then again alongside the next tool call each time a stage is finished, not all at the end. For a single quick action, don't.
 `
 }

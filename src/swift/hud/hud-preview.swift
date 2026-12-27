@@ -5,6 +5,20 @@ import SwiftUI
 /// excluded from screen capture, so this is how its design gets reviewed).
 enum HUDPreview {
 	@MainActor static func render(to dir: String) {
+		let flights = RunningTask(
+			job: "1", name: "Compare Goa flights",
+			steps: TaskSteps(
+				titles: [
+					"Find flights", "Check baggage rules", "Compare prices", "Check refund terms", "Pick the best two",
+				],
+				done: 3))
+		let icon = RunningTask(
+			job: "2", name: "Chrome extension icon",
+			steps: TaskSteps(titles: ["Read the design", "Draw it", "Export sizes"], done: 0))
+		let report = RunningTask(
+			job: "3", name: "A very long task name that keeps going and going",
+			steps: TaskSteps(
+				titles: ["Read", "Write a long first draft of everything in the quarterly report"], done: 2))
 		let states: [(String, (HUDModel) -> Void)] = [
 			(
 				"1-listening-empty",
@@ -157,6 +171,33 @@ enum HUDPreview {
 					m.status = "Dictating"
 					m.context = "Notes"
 					m.isDictationLocked = true
+				}
+			),
+			(
+				"15-task-progress",
+				{ m in
+					m.phase = .notice
+					m.status = "Task progress"
+					m.noticeIcon = "checklist"
+					m.tasks = [flights]
+				}
+			),
+			(
+				"16-listening-with-tasks",
+				{ m in
+					m.phase = .listening
+					m.status = "Listening"
+					m.tasks = [flights, icon]
+				}
+			),
+			(
+				"17-speaking-with-tasks",
+				{ m in
+					m.phase = .speaking
+					m.status = "Bol"
+					m.context = "what's on my calendar tomorrow?"
+					m.text = "You've got three things tomorrow: standup at 10, lunch at 1, and the design review at 4."
+					m.tasks = [flights, icon, report, RunningTask(job: "4", name: "Backup", steps: icon.steps)]
 				}
 			),
 			(

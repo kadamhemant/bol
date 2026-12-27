@@ -204,7 +204,11 @@ final class Controller {
 	/// What the brain is doing right now (latest tool), for the menu.
 	private(set) var activity = ""
 	/// Tasks the thread started that are still running, oldest first. They never hold the mic.
-	private(set) var tasks: [(job: String, name: String)] = []
+	private(set) var tasks: [RunningTask] = [] {
+		didSet { if tasks != oldValue { hud.model.tasks = tasks.filter { $0.steps != nil } } }
+	}
+	/// When the voice bar last came up by itself to show how tasks are going.
+	private var progressShownAt = Date.distantPast
 
 	/// What the thread is doing with your latest request.
 	private var brainTask = BrainTask.idle
@@ -374,7 +378,7 @@ final class Controller {
 		stopTaskSpeech(jobs: jobs.map { Set($0) })
 		let stopped = tasks.filter { stops.contains(job: $0.job) }
 		guard !stopped.isEmpty else { return }
-		for (job, _) in stopped { progress.end(id: job) }
+		for task in stopped { progress.end(id: task.job) }
 		let count = stopped.count
 		tasks.removeAll { stops.contains(job: $0.job) }
 		onStateChange?()
@@ -595,7 +599,7 @@ final class Controller {
 		let isWanted: Bool
 		switch state {
 		case .speaking, .thinking, .listening: isWanted = true
-		case .starting, .idle: isWanted = hud.model.isVisible
+		case .starting, .idle: isWanted = hud.model.isVisible && !hud.model.isPassive
 		}
 		if isWanted, escKey == nil {
 			escKey = HotKey(keyCode: kVK_Escape, modifiers: 0) { [weak self] in self?.escapePressed() }
@@ -936,12 +940,19 @@ final class Controller {
 			if state == .idle, status == "connected" {
 				hud.notice(title: "\(name) is connected", icon: "checkmark", hideAfter: 2)
 			}
-		case .task(let job, let name, let status):
+		case .task(let job, let name, let status, let steps):
 			switch status {
 			case .running:
 				guard !stops.contains(job: job) else { return }
-				if !tasks.contains(where: { $0.job == job }) { tasks.append((job, name)) }
 				follow(id: job, name: name)
+				progress.note(steps: steps, id: job)
+				guard let index = tasks.firstIndex(where: { $0.job == job }) else {
+					tasks.append(RunningTask(job: job, name: name, steps: steps))
+					break
+				}
+				let isFurther = steps.map { $0.done > (tasks[index].steps?.done ?? -1) } ?? false
+				tasks[index].steps = steps
+				if isFurther { showTaskProgress() }
 			case .done, .failed, .stopped:
 				if status == .stopped { stopTaskSpeech(jobs: [job]) }
 				// A finished task's result arrives (and is removed) just before this.
@@ -1053,6 +1064,16 @@ final class Controller {
 		guard state == .idle, !hud.model.isVisible || hud.model.phase == .notice else { return }
 		let detail = tasks.count == 1 ? tasks[0].name : ""
 		hud.notice(title: "Using computer, stand by", detail: detail, icon: "cursorarrow.click.2", hideAfter: 10)
+	}
+
+	/// A task finished a step: the voice bar comes up for a moment to show how far along it is, unless it's in
+	/// use, or you turned task updates off. While it's up for anything else, it shows the same bars.
+	private func showTaskProgress() {
+		guard config.isProgressSpoken, state == .idle, listening == nil, deferred.isEmpty, !hud.model.isVisible,
+			Date().timeIntervalSince(progressShownAt) >= Constants.taskProgressGapSeconds
+		else { return }
+		progressShownAt = Date()
+		hud.taskProgress(hideAfter: 3)
 	}
 
 	/// Shows a background result now, or once Bol isn't listening or speaking.

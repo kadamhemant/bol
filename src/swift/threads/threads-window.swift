@@ -18,6 +18,8 @@ struct ThreadsActions {
 	/// The user is deleting this thread: the brain lets go of it before its files go.
 	var forgetThread: (_ sessionId: String) -> Void = { _ in }
 	var openSettings: () -> Void = {}
+	/// The tasks working now, and how far along they are; nil if there's no brain to ask.
+	var runningTasks: (() -> [RunningTask])?
 }
 
 /// Bol's main window: every conversation and background task, read-only, with Talk and Settings at hand.
@@ -237,6 +239,15 @@ struct ThreadsView: View {
 			.padding(.top, 12)
 			.padding(.bottom, 14)
 			Rectangle().fill(UI.hairline).frame(height: 1)
+			if let steps = task.steps {
+				StepsChecklist(steps: steps, isLive: isLive)
+					.id(task.id)
+					.frame(maxWidth: 736)
+					.padding(.horizontal, 28)
+					.padding(.vertical, 12)
+					.frame(maxWidth: .infinity)
+				Rectangle().fill(UI.hairline).frame(height: 1)
+			}
 			if let transcript = store.transcript {
 				TranscriptView(threadId: task.id, transcript: transcript, isLive: isLive)
 			} else {
@@ -426,7 +437,9 @@ private struct TaskRow: View {
 					.lineLimit(1)
 					.truncationMode(.tail)
 				Spacer(minLength: 6)
-				if !isLive, let last = task.lastActivity {
+				if isLive, let steps = task.steps {
+					StepsBar(steps: steps, width: 40, height: 3)
+				} else if !isLive, let last = task.lastActivity {
 					Text(Format.compact(date: last, now: now))
 						.font(.system(size: 11).monospacedDigit())
 						.foregroundStyle(.tertiary)
@@ -447,7 +460,9 @@ private struct TaskRow: View {
 		.buttonStyle(.plain)
 		.onHover { isHovering = $0 }
 		.animation(.easeOut(duration: 0.1), value: isHovering)
-		.help("\(task.name)\nTask · \(isLive ? "working" : task.lastActivity == nil ? "not started" : "done")")
+		.help(
+			"\(task.name)\nTask · \(isLive ? task.steps.map { "\($0.label) steps done, now: \($0.current ?? "finishing up")" } ?? "working" : task.lastActivity == nil ? "not started" : "done")"
+		)
 	}
 }
 
@@ -495,11 +510,13 @@ final class ThreadsWindowController: NSObject, NSWindowDelegate {
 
 	@MainActor init(actions: ThreadsActions) {
 		store = ThreadStore()
+		store.runningTasks = actions.runningTasks
 		self.actions = actions
 		super.init()
 	}
 
-	@MainActor func show() {
+	/// `taskId`: opens on this task.
+	@MainActor func show(taskId: String? = nil) {
 		if window == nil {
 			let w = NSWindow(
 				contentViewController: NSHostingController(rootView: ThreadsView(store: store, actions: actions)))
@@ -517,6 +534,7 @@ final class ThreadsWindowController: NSObject, NSWindowDelegate {
 			window = w
 		}
 		store.start()
+		if let taskId { store.show(taskId: taskId) }
 		if let window { AppPresence.show(window: window) }
 	}
 

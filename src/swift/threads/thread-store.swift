@@ -27,10 +27,39 @@ struct TaskSummary: Identifiable, Equatable {
 	var lastActivity: Date?
 	/// What it said last: its result, when it's done.
 	var result: String?
+	/// Its plan and how far along it is, if it made one.
+	var steps: TaskSteps?
+	/// Its transcript ends with an answer: it finished its work rather than being stopped.
+	var isAnswered = false
+	/// Whether the brain is running it; nil if nobody can say, and its transcript has to tell.
+	var isRunning: Bool?
 
 	func isLive(now: Date) -> Bool {
-		lastActivity.map { now.timeIntervalSince($0) < ThreadStore.liveSeconds } ?? false
+		isRunning ?? lastActivity.map { now.timeIntervalSince($0) < ThreadStore.liveSeconds } ?? false
 	}
+
+	mutating func apply(outcome: TaskOutcome) {
+		result = outcome.result
+		steps = outcome.steps
+		isAnswered = outcome.isAnswered
+	}
+
+	/// Adds what the brain knows now to what the transcript says.
+	func updated(running: [RunningTask]) -> TaskSummary {
+		var task = self
+		let live = running.first { $0.job == id }
+		task.isRunning = live != nil
+		task.steps = live == nil ? steps?.ended(reply: isAnswered ? result : nil) : live?.steps
+		return task
+	}
+}
+
+/// What a task's transcript says about how it went, as of `modified`.
+struct TaskOutcome {
+	let modified: Date
+	let result: String?
+	let steps: TaskSteps?
+	let isAnswered: Bool
 }
 
 /// ~/.bol/tasks.jsonl: one line per task session (a task gets a new line if its session changes).
@@ -186,8 +215,12 @@ enum ThreadIndex {
 	private var timer: Timer?
 	private var loadedVersion: (id: String, modified: Date)?
 	private var titleCache: [URL: (modified: Date, title: String)] = [:]
-	/// Each task's last words, by transcript, rebuilt when the file changes.
-	private var resultCache: [URL: (modified: Date, result: String?)] = [:]
+	/// Each task's last words and steps, by transcript, rebuilt when the file changes.
+	private var resultCache: [URL: TaskOutcome] = [:]
+	/// The tasks the brain is running now; nil in previews, which have no brain.
+	var runningTasks: (() -> [RunningTask])?
+	/// A task to open as soon as it's listed (the window has just opened, or the task just started).
+	private var opening: (taskId: String, until: Date)?
 	private var isRefreshing = false
 	private let queue = DispatchQueue(label: "bol.threads", qos: .userInitiated)
 	/// Searchable text per transcript, rebuilt when the file changes.
@@ -225,6 +258,15 @@ enum ThreadIndex {
 	func show(task: TaskSummary) {
 		if let threadId = task.threadId, threadId != selectedId { selectedId = threadId }
 		openTaskId = task.id
+	}
+
+	/// Opens a task picked in the menu.
+	func show(taskId: String) {
+		if let task = tasks.first(where: { $0.id == taskId }) {
+			show(task: task)
+		} else {
+			opening = (taskId, Date().addingTimeInterval(10))
+		}
 	}
 
 	/// Moves the selection up (-1) or down (+1) the sidebar.
@@ -334,6 +376,11 @@ enum ThreadIndex {
 				if self.currentId != currentId { self.currentId = currentId }
 				self.titleCache = cache
 				self.resultCache = updatedResults
+				let tasks =
+					self.runningTasks.map { running in
+						let running = running()
+						return tasks.map { $0.updated(running: running) }
+					} ?? tasks
 				if self.tasks != tasks { self.tasks = tasks }
 				let taskSessions = Set(tasks.map(\.sessionId))
 				let threads = threads.filter { !taskSessions.contains($0.id) }
@@ -344,6 +391,12 @@ enum ThreadIndex {
 					self.selectedId = threads.first?.id
 				} else {
 					self.loadViewed(isForced: false)
+				}
+				if let opening = self.opening {
+					if opening.until < Date() || tasks.contains(where: { $0.id == opening.taskId }) {
+						self.opening = nil
+						tasks.first { $0.id == opening.taskId }.map(self.show(task:))
+					}
 				}
 			}
 		}
@@ -450,9 +503,9 @@ enum ThreadIndex {
 		_ = data.withUnsafeBufferPointer { write(fd, $0.baseAddress, $0.count) }
 	}
 
-	nonisolated private static func scanTasks(resultCache: [URL: (modified: Date, result: String?)]) -> (
-		[TaskSummary], [URL: (modified: Date, result: String?)]
-	) {
+	nonisolated private static func scanTasks(
+		resultCache: [URL: TaskOutcome]
+	) -> ([TaskSummary], [URL: TaskOutcome]) {
 		let text = (try? String(contentsOf: Constants.tasksFile, encoding: .utf8)) ?? ""
 		let files = transcriptFiles()
 		var cache = resultCache
@@ -467,11 +520,15 @@ enum ThreadIndex {
 			task.transcriptURL = url
 			task.lastActivity = modified
 			if let cached = cache[url], cached.modified == modified {
-				task.result = cached.result
+				task.apply(outcome: cached)
 			} else {
 				let data = (try? Data(contentsOf: url, options: .mappedIfSafe)) ?? Data()
-				task.result = TranscriptParser.parse(data: data).lastReply
-				cache[url] = (modified, task.result)
+				let transcript = TranscriptParser.parse(data: data)
+				let outcome = TaskOutcome(
+					modified: modified, result: transcript.lastReply, steps: transcript.steps,
+					isAnswered: transcript.endsWithReply)
+				task.apply(outcome: outcome)
+				cache[url] = outcome
 			}
 			return task
 		}

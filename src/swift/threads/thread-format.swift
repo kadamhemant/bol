@@ -12,7 +12,7 @@ enum ToolStyle {
 		if name == "Glob" || name == "Grep" || name == "ToolSearch" { return "magnifyingglass" }
 		if name == "WebSearch" || name == "WebFetch" { return "globe" }
 		if name == "Agent" || name == "Task" { return "person.2" }
-		if name == "TodoWrite" { return "checklist" }
+		if name == "TodoWrite" || name == "mcp__bol__update_steps" { return "checklist" }
 		if lower.contains("ask_codex") { return "chevron.left.forwardslash.chevron.right" }
 		if lower.contains("chrome") { return "safari" }
 		if lower.contains("screenshot") || lower.contains("look_at_screen") || lower.contains("zoom") {

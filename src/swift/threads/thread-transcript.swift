@@ -8,6 +8,8 @@ struct ThreadTranscript: Equatable {
 	/// Tokens in the context window on the latest request (input + cache read + cache write).
 	var contextTokens: Int? = nil
 	var lastActivity: Date? = nil
+	/// A task's plan for its latest work, as it last updated it.
+	var steps: TaskSteps? = nil
 
 	/// What was said, and what each step did, for the sidebar's search.
 	var searchableText: String {
@@ -28,6 +30,12 @@ struct ThreadTranscript: Equatable {
 			if case .assistant(let text) = item.kind { return text }
 		}
 		return nil
+	}
+
+	/// The last thing in it is an answer, not a step cut short.
+	var endsWithReply: Bool {
+		if case .assistant = items.last?.kind { return true }
+		return false
 	}
 
 	/// What the thread is about: the first thing the user asked.
@@ -137,6 +145,11 @@ enum TranscriptParser {
 						let name = block["name"] as? String ?? "tool"
 						let input = block["input"] as? [String: Any] ?? [:]
 						toolIndex[id] = transcript.items.count
+						if name == "mcp__bol__update_steps" {
+							transcript.steps = TaskSteps(
+								titles: input["steps"] as? [String] ?? transcript.steps?.titles ?? [],
+								done: input["done"] as? Int ?? 0)
+						}
 						if name == "mcp__bol__start_task" || name == "mcp__bol__message_task" {
 							let isStart = name == "mcp__bol__start_task"
 							append(
@@ -164,6 +177,7 @@ enum TranscriptParser {
 					break
 				}
 				if let text = message["content"] as? String {
+					if startsNewWork(text: text, after: transcript.items.last) { transcript.steps = nil }
 					appendUser(text: text, id: uuid, append: append)
 					break
 				}
@@ -187,7 +201,11 @@ enum TranscriptParser {
 					default: break
 					}
 				}
-				if !texts.isEmpty { appendUser(text: texts.joined(separator: "\n\n"), id: uuid, append: append) }
+				if !texts.isEmpty {
+					let text = texts.joined(separator: "\n\n")
+					if startsNewWork(text: text, after: transcript.items.last) { transcript.steps = nil }
+					appendUser(text: text, id: uuid, append: append)
+				}
 			default: break  // attachments, bookkeeping lines
 			}
 		}
@@ -302,6 +320,12 @@ enum TranscriptParser {
 		case "Agent", "Task": return string("description").map { "Agent: \($0)" } ?? "Ran an agent"
 		case "TodoWrite": return "Updated the plan"
 		case "mcp__bol__ask_codex": return "Asked Codex"
+		case "mcp__bol__update_steps":
+			let done = input["done"] as? Int ?? 0
+			if let steps = input["steps"] as? [String] {
+				return done == 0 ? "Planned \(steps.count) steps" : "Updated the plan"
+			}
+			return "Finished step \(done)"
 		case "ToolSearch": return "Looked up tools"
 		default:
 			let display = displayName(tool: name)
@@ -317,6 +341,14 @@ enum TranscriptParser {
 		let (request, notes) = splitNotes(text: text)
 		if request.isEmpty, notes.isEmpty { return }
 		append(id, .user(text: request, notes: notes))
+	}
+
+	/// A message to a task that had given its answer: its old plan is done with. One that arrives while it works,
+	/// or picks it up after a restart, isn't.
+	private static func startsNewWork(text: String, after last: TranscriptItem?) -> Bool {
+		guard case .assistant = last?.kind, !text.hasPrefix("[Bol restarted"), !text.hasPrefix("<task-notification")
+		else { return false }
+		return !splitNotes(text: text).request.isEmpty
 	}
 
 	private static func isInheritedEntry(date: Date?, since: Date?) -> Bool {

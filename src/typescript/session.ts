@@ -34,6 +34,7 @@ import {
 	loadTaskRecords,
 	loadTaskStates,
 	makeProgressTool,
+	makeStepsTool,
 	makeThreadTools,
 	recordTask,
 	RESUMED_TASK_NOTE,
@@ -205,6 +206,12 @@ class Conversation {
 							makeProgressTool({
 								onProgress: ({ text }) => {
 									if (!signal.aborted) this.reportProgress({ text })
+								},
+							}),
+							makeStepsTool({
+								onSteps: ({ steps, done }) => {
+									signal.throwIfAborted()
+									return this.updateSteps({ steps, done })
 								},
 							}),
 							...(IS_CODEX_ENABLED ? [makeCodexTool({ signal })] : []),
@@ -689,6 +696,17 @@ class Conversation {
 		this.emit({ type: 'progress', text })
 	}
 
+	private updateSteps({ steps, done }: { steps: string[] | null; done: number }) {
+		const task = this.job == null ? undefined : tasks.get(this.job)
+		if (task == null || task.conversation !== this) return 'This task was stopped.'
+		if (steps == null && task.steps.length === 0) return 'There is no plan yet: send `steps` too.'
+		if (steps != null) task.steps = steps
+		task.stepsDone = Math.min(done, task.steps.length)
+		taskEvent({ task })
+		saveStates()
+		return 'Shown. Carry on.'
+	}
+
 	emit(event: Record<string, unknown>) {
 		emit(this.job == null ? event : { ...event, job: this.job })
 	}
@@ -837,6 +855,10 @@ type Task = {
 	requests: string[]
 	/** Restarts it has been carried across since it was last asked something. */
 	resumes: number
+	/** Its plan for what it's working on, in order; empty for quick work. */
+	steps: string[]
+	/** How many of `steps` are finished, counted from the first. */
+	stepsDone: number
 }
 const tasks = new Map<string, Task>()
 
@@ -869,6 +891,8 @@ export async function loadTasks() {
 			progress: '',
 			requests: state.requests,
 			resumes: state.resumes,
+			steps: state.steps,
+			stepsDone: state.stepsDone,
 		})
 	}
 	for (const record of records) {
@@ -884,6 +908,8 @@ export async function loadTasks() {
 			progress: '',
 			requests: [],
 			resumes: 0,
+			steps: [],
+			stepsDone: 0,
 		})
 	}
 }
@@ -916,6 +942,8 @@ function saveStates() {
 			result: task.result.slice(0, 500),
 			requests: task.requests,
 			resumes: task.resumes,
+			steps: task.steps,
+			stepsDone: task.stepsDone,
 			at: new Date().toISOString(),
 		})),
 	})
@@ -929,7 +957,8 @@ function findTask({ name }: { name: string }): Task | null {
 }
 
 function taskEvent({ task }: { task: Task }) {
-	emit({ type: 'task', job: task.id, name: task.name, status: task.status, sessionId: task.sessionId })
+	const plan = task.steps.length === 0 ? {} : { steps: task.steps, stepsDone: task.stepsDone }
+	emit({ type: 'task', job: task.id, name: task.name, status: task.status, sessionId: task.sessionId, ...plan })
 }
 
 async function taskSessionStarted({ taskId, sessionId }: { taskId: string; sessionId: string }) {
@@ -1026,6 +1055,11 @@ function sendToTask({
 			origin: task.sessionId == null ? { kind: 'fresh' } : { kind: 'reopen', sessionId: task.sessionId },
 		})
 	}
+	// New work for a finished task has a plan of its own; a task cut off by a restart carries on with its.
+	if (task.status !== 'running') {
+		task.steps = []
+		task.stepsDone = 0
+	}
 	task.status = 'running'
 	task.progress = ''
 	task.requests.push(text)
@@ -1056,6 +1090,8 @@ const threadHandlers: ThreadHandlers = {
 			progress: '',
 			requests: [],
 			resumes: 0,
+			steps: [],
+			stepsDone: 0,
 		}
 		tasks.set(task.id, task)
 		foreground?.delegatedJobs.add(task.id)
@@ -1078,8 +1114,14 @@ const threadHandlers: ThreadHandlers = {
 		if (own.length === 0) return 'No tasks in this conversation yet.'
 		return own
 			.map((task) => {
-				const detail = task.status === 'running' && task.progress !== '' ? task.progress : task.result
-				return `- ${task.name}: ${task.status}${detail === '' ? '' : `. ${detail.slice(0, 200)}`}`
+				const isRunning = task.status === 'running'
+				const detail = isRunning && task.progress !== '' ? task.progress : task.result
+				const step = task.steps[task.stepsDone]
+				const steps =
+					!isRunning || task.steps.length === 0
+						? ''
+						: `, ${task.stepsDone} of ${task.steps.length} steps done${step == null ? '' : `, now: ${step}`}`
+				return `- ${task.name}: ${task.status}${steps}${detail === '' ? '' : `. ${detail.slice(0, 200)}`}`
 			})
 			.join('\n')
 	},

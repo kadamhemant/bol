@@ -9,6 +9,8 @@ struct ProgressTracker {
 		let name: String?
 		/// What it's doing, in words ("searching the web"), from its latest tool call.
 		var activity: String?
+		/// Its plan, and how far along it is.
+		var steps: TaskSteps?
 		/// Something the task asked to tell you, not said yet. A newer one replaces it.
 		var milestone: String?
 		var lastSpokenAt: Date
@@ -40,6 +42,11 @@ struct ProgressTracker {
 		works[i].activity = activity
 	}
 
+	mutating func note(steps: TaskSteps?, id: String) {
+		guard let i = works.firstIndex(where: { $0.id == id }) else { return }
+		works[i].steps = steps
+	}
+
 	mutating func note(milestone: String, id: String) {
 		guard let i = works.firstIndex(where: { $0.id == id }) else { return }
 		works[i].milestone = milestone
@@ -61,6 +68,10 @@ struct ProgressTracker {
 		spoke(index: i, now: now)
 		let work = works[i]
 		let subject = work.name ?? "your request"
+		if let steps = work.steps {
+			let step = steps.current.map { "on step \(steps.done + 1) of \(steps.titles.count), \($0)" }
+			return (work.id, work.name, "Still working on \(subject), \(step ?? "finishing up").")
+		}
 		return (work.id, work.name, "Still working on \(subject)\(work.activity.map { ", \($0) now" } ?? "").")
 	}
 
@@ -74,7 +85,7 @@ struct ProgressTracker {
 		if tool.hasPrefix("mcp__claude-in-chrome__") || tool.hasPrefix("mcp__claude_in_chrome__") {
 			return "using Chrome"
 		}
-		if tool == "mcp__bol__report_progress" { return nil }
+		if tool == "mcp__bol__report_progress" || tool == "mcp__bol__update_steps" { return nil }
 		if tool == "mcp__bol__ask_codex" { return "waiting for Codex" }
 		if tool == "mcp__bol__look_at_screen" { return "looking at your screen" }
 		if tool.hasPrefix("mcp__bol__") { return "using your Mac" }

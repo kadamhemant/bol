@@ -12,7 +12,8 @@
 //                    | {type:"screen", reason} | {type:"log", msg}
 //                    | {type:"idle", seq} | {type:"control", id, action, job, threadId, seq} | {type:"cancelControl", job?}
 //                    | {type:"mcpStatus", servers: [{name, status, error, source, tools}], problems: [{name, error}]}
-//                    | {type:"task", job, name, status, sessionId}: a task started, was messaged, finished or stopped
+//                    | {type:"task", job, name, status, sessionId, steps?, stepsDone?}: a task started, was messaged,
+//                      moved on, finished or stopped; `steps` is its plan, the first `stepsDone` of them finished
 //                    | {type:"skills", skills: [{name, description, argumentHint}]}: the skills Bol can use
 //                    | {type:"mcpSignIn", name, url, error}: a server's sign-in page was opened (or couldn't be)
 //                    | {type:"mcpSignInDone", name, status}: it connected, failed, or the sign-in timed out

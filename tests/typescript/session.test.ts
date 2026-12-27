@@ -954,6 +954,8 @@ const taskState = (fields: Partial<TaskState>): TaskState => ({
 	result: '',
 	requests: ['write the report'],
 	resumes: 0,
+	steps: [],
+	stepsDone: 0,
 	at: new Date().toISOString(),
 	...fields,
 })
@@ -1106,4 +1108,47 @@ test('a request resent after a login refresh is answered under its new id', asyn
 	const uuid = expectResent({ again: await retry.read(), original })
 	await retry.result('hi', { user_message_uuids: [uuid] })
 	expect(events.at(-1)).toEqual({ type: 'idle', seq: 1 })
+})
+
+test("a task's steps reach the app and list_tasks as it ticks them off, and end with its work", async () => {
+	const q = await fresh()
+	await q.init('steps')
+	await q.call('start_task', { name: 'flights', brief: 'compare' })
+	const task = await nextQuery()
+	await task.init('steps-task')
+	const latest = () => events.findLast((e) => e.type === 'task')!
+	expect(latest()).not.toHaveProperty('steps')
+	expect(await task.call('update_steps', { done: 1 })).toContain('no plan yet')
+	const steps = ['Find flights', 'Compare prices', 'Pick two']
+	await task.call('update_steps', { steps, done: 0 })
+	await task.call('update_steps', { done: 1 })
+	expect(latest()).toMatchObject({ status: 'running', steps, stepsDone: 1 })
+	expect(await q.call('list_tasks')).toContain('- flights: running, 1 of 3 steps done, now: Compare prices')
+	expect(states.find((state) => state.name === 'flights')).toMatchObject({ steps, stepsDone: 1 })
+	// The plan can grow, and a count past its end is the end.
+	const longer = [...steps, 'Check bags']
+	await task.call('update_steps', { steps: longer, done: 9 })
+	expect(latest()).toMatchObject({ steps: longer, stepsDone: 4 })
+	// A follow-up while it works keeps the plan; one after it finished starts without.
+	await q.call('message_task', { name: 'flights', text: 'only direct ones' })
+	expect(latest()).toMatchObject({ steps: longer })
+	await task.result('Two fit.', { queued_turn_count: 1 })
+	expect(await q.call('list_tasks')).toContain('- flights: running, 4 of 4 steps done. Two fit.')
+	await task.result('Two flights fit.')
+	expect(await q.call('list_tasks')).toContain('- flights: done. Two flights fit.')
+	await task.call('update_steps', { done: 0 }).catch(() => {})
+	expect(latest()).toMatchObject({ status: 'done', stepsDone: 4 })
+	await q.call('message_task', { name: 'flights', text: 'and hotels' })
+	expect(latest()).toMatchObject({ status: 'running' })
+	expect(latest()).not.toHaveProperty('steps')
+})
+
+test('a task carries its steps across a restart, and a state saved without any still loads', async () => {
+	states = [taskState({ taskId: 'cut-steps', name: 'steps', steps: ['One', 'Two'], stepsDone: 1 })]
+	await brain.loadTasks()
+	brain.resumeTasks()
+	await nextQuery()
+	expect(events.find((e) => e.type === 'task')).toMatchObject({ steps: ['One', 'Two'], stepsDone: 1 })
+	const { steps: _, stepsDone: __, ...old } = taskState({})
+	expect(tasks.TaskStateSchema.parse(old)).toMatchObject({ steps: [], stepsDone: 0 })
 })

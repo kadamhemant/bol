@@ -27,8 +27,8 @@ final class BrainBridge {
 		/// How the MCP servers are doing (sent as they connect, when mcp.json changes, or on request).
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
-		/// A task started, was messaged, finished or stopped.
-		case task(job: String, name: String, status: TaskStatus)
+		/// A task started, was messaged, moved on to its next step, finished or stopped.
+		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?)
 		/// The skills Bol can use (the user's Claude Code skills, plugins' and projects').
 		case skills([Skill])
 		/// An MCP server's sign-in page was opened in the browser (`url`), or couldn't be (`error`).
@@ -310,7 +310,7 @@ final class BrainBridge {
 		case tasksStopped
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
-		case task(job: String, name: String, status: TaskStatus)
+		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?)
 		case skills([Skill])
 		case mcpSignIn(name: String, url: String?, error: String?)
 		case mcpSignInDone(name: String, status: String)
@@ -326,7 +326,7 @@ final class BrainBridge {
 			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
 				seq, notificationSeq,
 				action, servers,
-				problems, status, skills, url, error
+				problems, status, skills, url, error, steps, stepsDone
 		}
 
 		init(from decoder: Decoder) throws {
@@ -372,7 +372,10 @@ final class BrainBridge {
 			case .task:
 				self = .task(
 					job: try c.decode(String.self, forKey: .job), name: try c.decode(String.self, forKey: .name),
-					status: try c.decode(TaskStatus.self, forKey: .status))
+					status: try c.decode(TaskStatus.self, forKey: .status),
+					steps: TaskSteps(
+						titles: try c.decodeIfPresent([String].self, forKey: .steps) ?? [],
+						done: try c.decodeIfPresent(Int.self, forKey: .stepsDone) ?? 0))
 			case .skills: self = .skills(try c.decode([Skill].self, forKey: .skills))
 			case .mcpSignIn:
 				self = .mcpSignIn(
@@ -451,7 +454,8 @@ final class BrainBridge {
 			onEvent?(.tasksStopped)
 		case .cancelControl(let job): onEvent?(.cancelControl(job: job))
 		case .mcpStatus(let report): onEvent?(.mcpStatus(report))
-		case .task(let job, let name, let status): onEvent?(.task(job: job, name: name, status: status))
+		case .task(let job, let name, let status, let steps):
+			onEvent?(.task(job: job, name: name, status: status, steps: steps))
 		case .skills(let skills): onEvent?(.skills(skills))
 		case .mcpSignIn(let name, let url, let error): onEvent?(.mcpSignIn(name: name, url: url, error: error))
 		case .mcpSignInDone(let name, let status): onEvent?(.mcpSignInDone(name: name, status: status))

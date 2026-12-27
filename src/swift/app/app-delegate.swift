@@ -83,7 +83,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				continueThread: { [weak controller] id in controller?.continueConversation(sessionId: id) },
 				messageTask: { [weak controller] id, text in controller?.message(task: id, text: text) },
 				forgetThread: { [weak controller] id in controller?.forgetThread(sessionId: id) },
-				openSettings: { [weak settings] in settings?.show() }))
+				openSettings: { [weak settings] in settings?.show() },
+				runningTasks: { [weak controller] in controller?.tasks ?? [] }))
 		let session = Session(
 			statusItem: statusItem, controller: controller, settings: settings, threads: threads,
 			onboarding: onboarding, icon: icon)
@@ -409,9 +410,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				thread.toolTip = controller.lastPrompt
 				menu.addItem(thread)
 			}
-			for (_, name) in controller.tasks {
-				let task = item(title: truncated(text: name), action: #selector(openThreads), symbol: "hourglass")
-				task.toolTip = "Task: \(name). Open Bol to see it or message it."
+			for running in controller.tasks {
+				let name = running.name
+				let task = item(title: truncated(text: name), action: #selector(openTask(_:)), symbol: "hourglass")
+				task.representedObject = running.job
+				task.toolTip = "Task: \(name). Open it to see every step or message it."
+				if let steps = running.steps {
+					task.attributedTitle = MenuProgress.title(name: truncated(text: name, limit: 30), steps: steps)
+					task.toolTip =
+						"\(name): \(steps.current ?? "Finishing up"). Open it to see every step or message it."
+				}
 				menu.addItem(task)
 			}
 			if !controller.tasks.isEmpty {
@@ -544,6 +552,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	@objc private func openSettings() { session?.settings.show() }
 
 	@MainActor @objc private func openThreads() { session?.threads.show() }
+
+	@MainActor @objc private func openTask(_ sender: NSMenuItem) {
+		session?.threads.show(taskId: sender.representedObject as? String)
+	}
 
 	@objc private func openOnboarding() {
 		let config = session?.settings.model.config

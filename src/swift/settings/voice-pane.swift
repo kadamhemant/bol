@@ -24,7 +24,8 @@ struct VoicePane: View {
 				{
 					Toggle("", isOn: $model.config.isSilentMode).labelsHidden().toggleStyle(.switch).controlSize(.small)
 				}
-				SettingsRow("Task updates", icon: "hourglass", help: "Say how tasks are going while they run") {
+				SettingsRow("Task updates", icon: "hourglass", help: "Say and show how tasks are going while they run")
+				{
 					Toggle("", isOn: $model.config.isProgressSpoken).labelsHidden().toggleStyle(.switch)
 						.controlSize(.small)
 				}

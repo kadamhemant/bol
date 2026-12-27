@@ -59,6 +59,12 @@ final class HUDModel: ObservableObject {
 	@Published var isDictationLocked = false
 	/// The dictation key, for hints ("fn").
 	@Published var dictationKey = DictationKey.fn.glyph
+	/// Tasks working in the background that have a plan, with how far along they are.
+	@Published var tasks: [RunningTask] = []
+	/// It came up by itself, only to show progress: Esc stays with the app you're in.
+	var isPassive = false {
+		didSet { if isPassive != oldValue { onVisibilityChange?(isVisible) } }
+	}
 	/// Files dropped on the bar, sent with the next request.
 	@Published var attachments: [URL] = []
 	/// Files are being dragged somewhere on screen (the bar can take them).
@@ -161,6 +167,7 @@ private struct Bar: View {
 		.animation(.easeOut(duration: 0.16), value: model.text)
 		.animation(.easeOut(duration: 0.2), value: model.activity)
 		.animation(.easeOut(duration: 0.2), value: model.context)
+		.animation(.easeOut(duration: 0.25), value: model.tasks)
 	}
 }
 
@@ -399,6 +406,17 @@ private struct BarContent: View {
 				AttachmentChips(urls: model.attachments)
 					.transition(.opacity.combined(with: .move(edge: .bottom)))
 			}
+			if !model.tasks.isEmpty, isShowingTasks {
+				TaskProgressRows(tasks: model.tasks)
+					.transition(.opacity)
+			}
+		}
+	}
+
+	private var isShowingTasks: Bool {
+		switch model.phase {
+		case .listening, .followUp, .thinking, .looking, .speaking, .replied, .notice: return true
+		case .dictating, .transcribing, .error, .dropZone: return false
 		}
 	}
 
@@ -538,6 +556,48 @@ private struct ActivityRow: View {
 			}
 		}
 		.id(model.activity)
+	}
+}
+
+/// How far along each running task is: a bar, "3 of 5", its name and the step it's on.
+private struct TaskProgressRows: View {
+	let tasks: [RunningTask]
+	private static let shownCount = 3
+	private static let barWidth: CGFloat = 64
+
+	var body: some View {
+		VStack(alignment: .leading, spacing: 5) {
+			ForEach(tasks.prefix(Self.shownCount)) { task in
+				if let steps = task.steps { row(name: task.name, steps: steps) }
+			}
+			if tasks.count > Self.shownCount {
+				Text("+\(tasks.count - Self.shownCount) more").font(.system(size: 11)).foregroundStyle(
+					.white.opacity(0.4))
+			}
+		}
+		.padding(.top, 3)
+	}
+
+	private func row(name: String, steps: TaskSteps) -> some View {
+		HStack(spacing: 8) {
+			ZStack(alignment: .leading) {
+				Capsule().fill(Color.white.opacity(0.14))
+				Capsule().fill(LinearGradient(gradient: Brand.gradient, startPoint: .leading, endPoint: .trailing))
+					.frame(width: max(4, Self.barWidth * steps.fraction))
+			}
+			.frame(width: Self.barWidth, height: 4)
+			Text(steps.label)
+				.font(.system(size: 11.5).monospacedDigit()).foregroundStyle(.white.opacity(0.5))
+				.fixedSize()
+			Text(name)
+				.font(.system(size: 12.5, weight: .medium)).foregroundStyle(.white.opacity(0.85))
+				.lineLimit(1).layoutPriority(1)
+			Text(steps.current ?? "Finishing up")
+				.font(.system(size: 12.5)).foregroundStyle(.white.opacity(0.5))
+				.lineLimit(1).truncationMode(.tail)
+		}
+		.accessibilityElement(children: .ignore)
+		.accessibilityLabel("\(name): \(steps.label) steps done, \(steps.current ?? "finishing up")")
 	}
 }
 
@@ -1045,6 +1105,13 @@ final class HUD {
 		hide(after: hideAfter)
 	}
 
+	/// The bars of the running tasks, for a moment.
+	func taskProgress(hideAfter: TimeInterval) {
+		model.noticeIcon = "checklist"
+		set(phase: .notice, status: "Task progress", text: "", context: "", isPassive: true)
+		hide(after: hideAfter)
+	}
+
 	func error(title: String, detail: String = "", hideAfter: TimeInterval = 8) {
 		set(phase: .error, status: title, text: detail, context: "")
 		hide(after: hideAfter)
@@ -1083,7 +1150,8 @@ final class HUD {
 
 	// MARK: Show / hide
 
-	private func set(phase: HUDPhase, status: String, text: String, context: String) {
+	private func set(phase: HUDPhase, status: String, text: String, context: String, isPassive: Bool = false) {
+		model.isPassive = isPassive
 		model.phase = phase
 		model.status = status
 		model.text = text
@@ -1268,6 +1336,7 @@ final class HUD {
 			case "read_clipboard", "write_clipboard": return ("doc.on.clipboard", "Using the clipboard")
 			case "ask_codex": return ("chevron.left.forwardslash.chevron.right", "Asking Codex")
 			case "report_progress": return ("text.bubble", "Telling you how it's going")
+			case "update_steps": return ("checklist", "Planning the steps")
 			case "wait": return ("hourglass", "Waiting")
 			case "computer_batch": return ("cursorarrow.click.2", s.isEmpty ? "Operating your Mac" : s)
 			default: return ("cursorarrow.click", "Clicking")

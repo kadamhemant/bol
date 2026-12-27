@@ -382,12 +382,12 @@ private struct WorkView: View {
 					Image(systemName: "chevron.right").font(.system(size: 9, weight: .semibold))
 						.rotationEffect(.degrees(isExpanded ? 90 : 0))
 						.frame(width: 10)
-					let steps = calls.isEmpty ? "" : " · \(calls.count) step\(calls.count == 1 ? "" : "s")"
+					let actions = calls.isEmpty ? "" : " · \(calls.count) action\(calls.count == 1 ? "" : "s")"
 					if work.isRunning {
 						ProgressView().controlSize(.mini)
-						RunningTime(since: work.startedAt, suffix: steps)
+						RunningTime(since: work.startedAt, suffix: actions)
 					} else {
-						Text((work.duration.map { "Worked for \(Format.duration(seconds: $0))" } ?? "Worked") + steps)
+						Text((work.duration.map { "Worked for \(Format.duration(seconds: $0))" } ?? "Worked") + actions)
 					}
 					if failed > 0 {
 						HStack(spacing: 3) {
@@ -423,7 +423,7 @@ private struct WorkView: View {
 		let hidden = isShowingAll ? 0 : max(0, work.items.count - Self.recentCount)
 		return VStack(alignment: .leading, spacing: 0) {
 			if hidden > 0 {
-				Button("Show \(hidden) earlier step\(hidden == 1 ? "" : "s")") { isShowingAll = true }
+				Button("Show \(hidden) earlier action\(hidden == 1 ? "" : "s")") { isShowingAll = true }
 					.buttonStyle(.plain)
 					.font(.system(size: 11.5, weight: .medium))
 					.foregroundStyle(.secondary)
@@ -497,6 +497,14 @@ private struct TaskCard: View {
 				}
 				Text(mention.text).font(.system(size: 12.5)).foregroundStyle(.secondary).lineLimit(2)
 					.multilineTextAlignment(.leading)
+				if let steps = task?.steps, let links, task?.isLive(now: links.now) == true {
+					HStack(spacing: 8) {
+						StepsBar(steps: steps)
+						Text(steps.label).monospacedDigit()
+						Text("· \(steps.current ?? "Finishing up")").lineLimit(1).truncationMode(.tail)
+					}
+					.font(.system(size: 12)).foregroundStyle(.secondary)
+				}
 				if let result = task?.result, let links, task?.isLive(now: links.now) == false {
 					Rectangle().fill(UI.hairline).frame(height: 1)
 					Text(result).font(.system(size: 12.5)).lineLimit(3).multilineTextAlignment(.leading)

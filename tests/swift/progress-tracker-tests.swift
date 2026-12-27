@@ -19,6 +19,20 @@ import Testing
 		#expect(tracker.next(now: at(120), checkInSeconds: 60) != nil)
 	}
 
+	@Test func checksInWithTheStepItIsOn() {
+		var tracker = ProgressTracker()
+		tracker.begin(id: "t1", name: "Trip plan", now: start)
+		tracker.note(tool: "WebSearch", id: "t1")
+		tracker.note(tool: "mcp__bol__update_steps", id: "t1")
+		tracker.note(steps: TaskSteps(titles: ["Find flights", "Compare prices"], done: 1), id: "t1")
+		#expect(
+			tracker.next(now: at(60), checkInSeconds: 60)?.text
+				== "Still working on Trip plan, on step 2 of 2, Compare prices.")
+		tracker.note(steps: TaskSteps(titles: ["Find flights", "Compare prices"], done: 2), id: "t1")
+		#expect(
+			tracker.next(now: at(120), checkInSeconds: 60)?.text == "Still working on Trip plan, finishing up.")
+	}
+
 	@Test func saysMilestonesSoonAndOnce() {
 		var tracker = ProgressTracker()
 		tracker.begin(id: "t1", name: "Trip plan", now: start)
