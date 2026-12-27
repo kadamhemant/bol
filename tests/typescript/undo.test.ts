@@ -335,6 +335,20 @@ test('a nearly full disk still has room for copies of small files', async () => 
 	expect(readFileSync(at('small.txt'), 'utf8')).toBe('before')
 })
 
+test('when macOS keeps the Trash shut, a trashed file comes back from its copy', async () => {
+	put('a.txt', 'before', 0o640)
+	put('folder/b.txt', 'inside')
+	const before = picture()
+	await sh('trash a.txt folder')
+	chmodSync(trash, 0o500)
+	const { back, failed } = await undoChanges({ changes, set: last() })
+	expect(failed).toEqual([])
+	expect(back.length).toBeGreaterThan(0)
+	expect(picture()).toEqual(before)
+	chmodSync(trash, 0o700)
+	expect(readdirSync(trash).sort()).toEqual(['a.txt', 'folder'])
+})
+
 test('a slow copy is given up on', async () => {
 	await restart({ copyMs: 50, copy: async () => Promise.reject(new DOMException('', 'TimeoutError')) })
 	put('a.txt', 'before')
