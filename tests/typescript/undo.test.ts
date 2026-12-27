@@ -323,6 +323,18 @@ test('a full disk or a failed copy never stops the command, and is said', async 
 	}
 })
 
+test('a nearly full disk still has room for copies of small files', async () => {
+	await restart({ freeBytes: async () => 5000 })
+	put('small.txt', 'before')
+	put('big.txt', 'x'.repeat(200))
+	await sh('echo after > small.txt; echo after > big.txt')
+	const items = planUndo({ changes, set: last() }).items
+	expect(items.find(({ path }) => path === at('small.txt'))?.why).toBeNull()
+	expect(items.find(({ path }) => path === at('big.txt'))?.why).toContain('no room')
+	await undoChanges({ changes, set: last() })
+	expect(readFileSync(at('small.txt'), 'utf8')).toBe('before')
+})
+
 test('a slow copy is given up on', async () => {
 	await restart({ copyMs: 50, copy: async () => Promise.reject(new DOMException('', 'TimeoutError')) })
 	put('a.txt', 'before')

@@ -109,7 +109,10 @@ export class UndoService {
 			type: 'undoCheck',
 			id,
 			problem: typeof found === 'string' ? found : items.length === 0 ? 'Everything is already as it was.' : null,
-			items: items.map((item) => ({ ...item, text: describeItem(item) })),
+			items: items.map((item) => ({
+				...item,
+				text: describeItem(item.why == null ? item : { ...item, kind: 'restore' }),
+			})),
 			limits: set == null ? [] : limitsOf({ set }),
 		})
 	}
@@ -136,12 +139,15 @@ export class UndoService {
 	private report({ set, outcome: { back, kept, failed } }: { set: ChangeSet; outcome: Outcome }): string[] {
 		return [
 			...listed({ title: 'Put back:', items: back, about: describeItem }),
-			...listed({ title: 'Changed since, so left as it is:', items: kept, about: describeItem }),
+			...listed({
+				title: 'Changed since, so left as it is:',
+				items: kept,
+				about: (item) => describeItem({ ...item, kind: 'restore' }),
+			}),
 			...listed({
 				title: 'Couldn’t be put back:',
 				items: failed,
-				about: (item) =>
-					`${describeItem({ ...item, kind: 'restore' }).replace(/ \(as it was before\)$/, '')}: ${item.why}`,
+				about: (item) => `${describeItem({ ...item, kind: 'restore' })}: ${item.why}`,
 			}),
 			...limitsOf({ set }),
 		]
@@ -222,7 +228,9 @@ export class UndoService {
 					this.send()
 					const report = this.report({ set, outcome })
 					if (outcome.kept.length > 0)
-						report.push('Tell the user what was kept, and ask whether to replace it.')
+						report.push(
+							'Tell the user what was kept, and ask what to do with it: replace it, or take out only what you changed. Until they answer, leave it alone: no editing it yourself.',
+						)
 					report.push(
 						outcome.undo == null
 							? 'Nothing was undone. Say so plainly.'
@@ -245,7 +253,7 @@ export class UndoService {
 			`${shortId(set)}: ${madeBy(set)}, ${ago(set.at)}.`,
 			...listed({ title: 'Would be put back:', items: can, about: describeItem }),
 			...listed({
-				title: 'Changed since, by the user or something else. Kept unless they say yes to replacing it (full path for `replace`):',
+				title: 'Changed since, by the user or something else. Kept, and not edited by you either, unless they say yes to it (full path for `replace`):',
 				items: changed,
 				about: ({ path }) => path,
 			}),

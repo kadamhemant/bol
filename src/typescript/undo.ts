@@ -505,7 +505,7 @@ const shortPath = (path: string) => (path.startsWith(HOME + sep) ? `~${path.slic
 export function describeItem({ kind, path, at }: Item): string {
 	if (kind === 'remove') return `${shortPath(path)} (Bol made it; goes to the Trash)`
 	if (kind === 'moveBack') return `${shortPath(path)} (moved back from ${shortPath(at ?? '')})`
-	return `${shortPath(path)} (as it was before)`
+	return shortPath(path)
 }
 
 /** What an undo of this doesn't cover, in sentences. */

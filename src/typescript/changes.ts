@@ -26,8 +26,9 @@ const MAX_BYTES = 1024 ** 3
 const MAX_FILES = 5000
 /** How long all copying before one call may take. */
 const COPY_MS = 3000
-/** Left free on the disk, whatever happens. */
+/** Below this much free disk, a copy may only take a small part of what's left, so that small files still get one. */
 const SPARE_BYTES = 1024 ** 3
+const LAST_PART = 0.02
 
 // MARK: What is where
 
@@ -590,7 +591,9 @@ export class ChangeLog {
 		const copy = crypto.randomUUID()
 		const to = join(this.dir, set.id, copy)
 		try {
-			if (bytesOf(set) + bytes > this.keepBytes || (await this.freeBytes(this.dir)) < bytes + SPARE_BYTES) {
+			const free = await this.freeBytes(this.dir)
+			const isRoomy = free - bytes >= SPARE_BYTES || (free > 0 && bytes <= free * LAST_PART)
+			if (bytesOf(set) + bytes > this.keepBytes || !isRoomy) {
 				entry.why = 'space'
 				return
 			}
