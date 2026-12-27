@@ -36,6 +36,15 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
   (Settings → Voice → Task updates), and when they're done. If Bol restarts, they carry on.
   Longer ones show a progress bar ("3 of 5") in the menu, the voice bar and the Bol window, where you can open a
   task to see its checklist and everything it does.
+- **Routines:** "Every weekday at 8, tell me my meetings and important email." "Remind me at 4 to call Sam." "When a PDF
+  lands in Downloads, file it." Say it, and Bol does it by itself; add "only tell me if something matters" to hear less.
+  Settings → Routines and the Bol window list each one, with its next run, last result, Run Now, Pause and Delete.
+  - Bol has to be open and the Mac awake. A run missed by under two hours happens on waking; Bol tells you about older ones.
+  - Nobody is watching a run, so it can do less: it reads and files things, but whatever it wants to send, change in a
+    connected service, run as a program or open on an unfamiliar website waits on a card, and only a press on that card
+    counts. **Always Allow in This Routine** skips the card next time; buying and deleting for good always ask.
+  - One run at a time, 15 minutes apart, 24 a day. Routines wait when your Claude plan is 80% used (changeable), and one
+    that fails three times in a row is paused.
 - **Codex:** say "ask ChatGPT to review this project" and a task asks Codex, on your ChatGPT plan. Needs the Codex
   CLI, signed in with ChatGPT (Settings → Assistant → Codex). Read-only unless you ask for changes.
 - **Dictation:** hold fn in any app, speak, let go to paste. Optional.
@@ -52,7 +61,7 @@ Needs Bun and the Swift command-line tools. For permissions that survive rebuild
 certificate named "Bol Local Signing" in Keychain Access (or set `BOL_LOCAL_IDENTITY`).
 
 ```
-src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, threads, settings…)
+src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, routines, threads, settings…)
 src/typescript/   the brain: Claude Agent SDK, compiled to one executable
 tests/swift/      Swift Testing suites
 website/          agentbol.com and the update feed (latest.json), a Cloudflare Worker
