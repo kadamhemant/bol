@@ -262,7 +262,7 @@ extension ControlStopTests {
 		#expect(deferred.results.count == 1)
 		#expect(deferred.nextResult(state: .thinking, isTranscribing: false) == nil)
 		#expect(deferred.nextResult(state: .idle, isTranscribing: true) == nil)
-		guard case .result(_, let text, _, _, _)? = deferred.nextResult(state: .idle, isTranscribing: false) else {
+		guard case .result(_, let text, _, _, _, _)? = deferred.nextResult(state: .idle, isTranscribing: false) else {
 			Issue.record("Missing command result")
 			return
 		}
@@ -330,7 +330,7 @@ extension ControlStopTests {
 		deferred.discardForeground()
 		#expect(deferred.announcement == nil)
 		#expect(deferred.results.count == 1)
-		if case .result(_, let text, _, _, _)? = deferred.results.first {
+		if case .result(_, let text, _, _, _, _)? = deferred.results.first {
 			#expect(text == "done")
 		}
 	}

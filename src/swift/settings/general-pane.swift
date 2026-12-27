@@ -21,6 +21,7 @@ struct GeneralPane: View {
 					.labelsHidden().toggleStyle(.switch).controlSize(.small)
 				}
 			}
+			notificationsGroup
 			updatesGroup
 			otherAudio
 			SettingsGroup(title: "Files") {
@@ -44,6 +45,22 @@ struct GeneralPane: View {
 
 	private static let otherAudioOptions = OtherAudioBehavior.allCases.map {
 		SelectOption(id: $0.rawValue, title: $0.title, subtitle: $0.subtitle)
+	}
+
+	private static let notificationOptions = NotificationMode.allCases.map {
+		SelectOption(id: $0.rawValue, title: $0.title, subtitle: $0.subtitle)
+	}
+
+	private var notificationsGroup: some View {
+		SettingsGroup(title: "Notifications") {
+			SettingsRow("Notify me", icon: "bell", help: "When a task finishes, fails or needs your answer") {
+				Select(
+					options: Self.notificationOptions,
+					selection: Binding(
+						get: { model.config.notifications.rawValue },
+						set: { model.config.notifications = NotificationMode(rawValue: $0) ?? .whenMissed }))
+			}
+		}
 	}
 
 	/// Version, automatic updates, and checking or installing by hand.

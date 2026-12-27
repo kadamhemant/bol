@@ -29,6 +29,9 @@ final class BrainBridge {
 		case screen(reason: String, job: String?)
 		/// A task started, was messaged, moved on to its next step, finished or stopped.
 		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?)
+		/// Something waits for your yes on a card (sent again whenever the brain starts).
+		case approval(Approval)
+		case approvalDone(id: String)
 		/// The skills Bol can use (the user's Claude Code skills, plugins' and projects').
 		case skills([Skill])
 		/// An MCP server's sign-in page was opened in the browser (`url`), or couldn't be (`error`).
@@ -207,7 +210,14 @@ final class BrainBridge {
 		}
 	}
 	/// A follow-up for a task (from the Threads window); a finished task picks up its session again.
-	func message(task job: String, text: String) { send(command: .messageTask(job: job, text: text)) }
+	/// `isByHand`: you typed it yourself, so a "yes" in it counts as yours.
+	func message(task job: String, text: String, isByHand: Bool) {
+		send(command: .messageTask(job: job, text: text, isByHand: isByHand))
+	}
+	/// Yes or No on a card, with your wording. `seq` numbers it as a request when the conversation asked.
+	func answer(approval id: String, isApproved: Bool, edits: [String: String], seq: Int?) -> Bool {
+		send(command: .answerApproval(id: id, isApproved: isApproved, edits: edits, seq: seq))
+	}
 	func stopTasks(jobs: [String]?) {
 		if send(command: .stopTasks(jobs: jobs)) { pendingTaskStops += 1 }
 	}
@@ -241,7 +251,8 @@ final class BrainBridge {
 
 	private enum Command: Encodable {
 		case say(text: String, seq: Int)
-		case messageTask(job: String, text: String)
+		case messageTask(job: String, text: String, isByHand: Bool)
+		case answerApproval(id: String, isApproved: Bool, edits: [String: String], seq: Int?)
 		case stopTasks(jobs: [String]?)
 		case mcpSignIn(name: String)
 		case forgetThread(sessionId: String)
@@ -252,7 +263,7 @@ final class BrainBridge {
 		case mcpStatus
 
 		private enum Key: String, CodingKey {
-			case type, text, job, jobs, seq, id, isError, images, sessionId, name
+			case type, text, job, jobs, seq, id, isError, images, sessionId, name, isByHand, isApproved, edits
 		}
 
 		func encode(to encoder: Encoder) throws {
@@ -262,10 +273,17 @@ final class BrainBridge {
 				try container.encode("say", forKey: .type)
 				try container.encode(text, forKey: .text)
 				try container.encode(seq, forKey: .seq)
-			case .messageTask(let job, let text):
+			case .messageTask(let job, let text, let isByHand):
+				try container.encode(isByHand, forKey: .isByHand)
 				try container.encode("messageTask", forKey: .type)
 				try container.encode(job, forKey: .job)
 				try container.encode(text, forKey: .text)
+			case .answerApproval(let id, let isApproved, let edits, let seq):
+				try container.encode("answerApproval", forKey: .type)
+				try container.encode(id, forKey: .id)
+				try container.encode(isApproved, forKey: .isApproved)
+				try container.encode(edits, forKey: .edits)
+				try container.encodeIfPresent(seq, forKey: .seq)
 			case .stopTasks(let jobs):
 				try container.encode("stopTasks", forKey: .type)
 				try container.encodeIfPresent(jobs, forKey: .jobs)
@@ -311,6 +329,8 @@ final class BrainBridge {
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
 		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?)
+		case approval(Approval)
+		case approvalDone(id: String)
 		case skills([Skill])
 		case mcpSignIn(name: String, url: String?, error: String?)
 		case mcpSignInDone(name: String, status: String)
@@ -319,7 +339,7 @@ final class BrainBridge {
 		private enum Kind: String, Decodable {
 			case ready, tool, announcement, progress, text, result, idle, control, cancelControl, tasksStopped,
 				mcpStatus, screen,
-				task, skills, mcpSignIn,
+				task, approval, approvalDone, skills, mcpSignIn,
 				mcpSignInDone, log
 		}
 		private enum Key: String, CodingKey {
@@ -376,6 +396,8 @@ final class BrainBridge {
 					steps: TaskSteps(
 						titles: try c.decodeIfPresent([String].self, forKey: .steps) ?? [],
 						done: try c.decodeIfPresent(Int.self, forKey: .stepsDone) ?? 0))
+			case .approval: self = .approval(try Approval(from: decoder))
+			case .approvalDone: self = .approvalDone(id: try c.decode(String.self, forKey: .id))
 			case .skills: self = .skills(try c.decode([Skill].self, forKey: .skills))
 			case .mcpSignIn:
 				self = .mcpSignIn(
@@ -456,6 +478,8 @@ final class BrainBridge {
 		case .mcpStatus(let report): onEvent?(.mcpStatus(report))
 		case .task(let job, let name, let status, let steps):
 			onEvent?(.task(job: job, name: name, status: status, steps: steps))
+		case .approval(let card): onEvent?(.approval(card))
+		case .approvalDone(let id): onEvent?(.approvalDone(id: id))
 		case .skills(let skills): onEvent?(.skills(skills))
 		case .mcpSignIn(let name, let url, let error): onEvent?(.mcpSignIn(name: name, url: url, error: error))
 		case .mcpSignInDone(let name, let status): onEvent?(.mcpSignInDone(name: name, status: status))

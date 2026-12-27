@@ -109,13 +109,14 @@ struct KeyGlyph: Equatable, Hashable {
 
 /// Bol's global shortcuts. Each one works from any app.
 enum ShortcutAction: String, CaseIterable, Identifiable {
-	case talk, pasteLastDictation, openBol, newConversation
+	case talk, typeRequest, pasteLastDictation, openBol, newConversation
 
 	var id: String { rawValue }
 
 	var title: String {
 		switch self {
 		case .talk: return "Talk to Bol"
+		case .typeRequest: return "Type to Bol"
 		case .pasteLastDictation: return "Paste last dictation"
 		case .openBol: return "Open Bol"
 		case .newConversation: return "New conversation"
@@ -125,6 +126,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 	var subtitle: String {
 		switch self {
 		case .talk: return "Start talking, or interrupt Bol and talk"
+		case .typeRequest: return "Replies to it are shown, not spoken"
 		case .pasteLastDictation: return "Pastes it again where you're typing"
 		case .openBol: return "Threads, tasks and what Bol did"
 		case .newConversation: return "Bol starts fresh from here"
@@ -134,6 +136,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 	var icon: String {
 		switch self {
 		case .talk: return "mic"
+		case .typeRequest: return "keyboard"
 		case .pasteLastDictation: return "doc.on.clipboard"
 		case .openBol: return "bubble.left.and.text.bubble.right"
 		case .newConversation: return "square.and.pencil"
@@ -143,6 +146,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 	var defaultShortcut: Shortcut? {
 		switch self {
 		case .talk: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.command])
+		case .typeRequest: return Shortcut(keyCode: kVK_ANSI_J, modifiers: [.option, .shift])
 		case .pasteLastDictation: return Shortcut(keyCode: kVK_ANSI_V, modifiers: [.option, .shift])
 		case .openBol, .newConversation: return nil
 		}
@@ -153,6 +157,7 @@ enum ShortcutAction: String, CaseIterable, Identifiable {
 /// so a cleared shortcut stays cleared instead of falling back to its default on the next launch.
 struct ShortcutSettings: Equatable {
 	var talk = ShortcutAction.talk.defaultShortcut
+	var typeRequest = ShortcutAction.typeRequest.defaultShortcut
 	var pasteLastDictation = ShortcutAction.pasteLastDictation.defaultShortcut
 	var openBol = ShortcutAction.openBol.defaultShortcut
 	var newConversation = ShortcutAction.newConversation.defaultShortcut
@@ -161,6 +166,7 @@ struct ShortcutSettings: Equatable {
 		get {
 			switch action {
 			case .talk: return talk
+			case .typeRequest: return typeRequest
 			case .pasteLastDictation: return pasteLastDictation
 			case .openBol: return openBol
 			case .newConversation: return newConversation
@@ -169,6 +175,7 @@ struct ShortcutSettings: Equatable {
 		set {
 			switch action {
 			case .talk: talk = newValue
+			case .typeRequest: typeRequest = newValue
 			case .pasteLastDictation: pasteLastDictation = newValue
 			case .openBol: openBol = newValue
 			case .newConversation: newConversation = newValue
@@ -223,7 +230,7 @@ struct ShortcutSettings: Equatable {
 
 extension ShortcutSettings: Codable {
 	private enum CodingKeys: String, CodingKey {
-		case talk, pasteLastDictation, openBol, newConversation
+		case talk, typeRequest, pasteLastDictation, openBol, newConversation
 	}
 
 	init(from decoder: Decoder) throws {
@@ -237,12 +244,20 @@ extension ShortcutSettings: Codable {
 		pasteLastDictation = try value(key: .pasteLastDictation, fallback: defaults.pasteLastDictation)
 		openBol = try value(key: .openBol, fallback: defaults.openBol)
 		newConversation = try value(key: .newConversation, fallback: defaults.newConversation)
+		typeRequest = try value(key: .typeRequest, fallback: defaults.typeRequest)
+		// Added later than the others: its default must not take keys you'd already given to one of them.
+		if !container.contains(.typeRequest), let shortcut = typeRequest,
+			action(using: shortcut, except: .typeRequest) != nil
+		{
+			typeRequest = nil
+		}
 	}
 
 	/// Writes null for a shortcut that's off.
 	func encode(to encoder: Encoder) throws {
 		var container = encoder.container(keyedBy: CodingKeys.self)
 		try container.encode(talk, forKey: .talk)
+		try container.encode(typeRequest, forKey: .typeRequest)
 		try container.encode(pasteLastDictation, forKey: .pasteLastDictation)
 		try container.encode(openBol, forKey: .openBol)
 		try container.encode(newConversation, forKey: .newConversation)

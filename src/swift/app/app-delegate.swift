@@ -32,6 +32,28 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	private var isMenuOpen = false
 	private let updates = UpdateChecker.shared
 
+	/// A click on a notification can be what starts Bol, so its handler is there before launch finishes.
+	func applicationWillFinishLaunching(_ notification: Notification) {
+		Notifications.shared.onOpen = { [weak self] kind in self?.open(notification: kind) }
+		Notifications.shared.start()
+	}
+
+	/// A notification was clicked.
+	private func open(notification kind: Notifications.Kind) {
+		guard let session else { return }
+		switch kind {
+		case .update: updates.openDownload()
+		case .task(let job): Task { @MainActor in session.threads.show(taskId: job) }
+		case .approval(let id, let job):
+			// Answered or withdrawn since: what became of it is with its task.
+			if session.controller.approvals.model.cards.contains(where: { $0.id == id }) {
+				session.controller.approvals.show(id: id)
+			} else {
+				Task { @MainActor in session.threads.show(taskId: job) }
+			}
+		}
+	}
+
 	func applicationDidFinishLaunching(_ notification: Notification) {
 		let config = Config.load()
 		let controller = Controller(config: config)
@@ -100,7 +122,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			// Nothing listening, thinking, speaking or running in the background, and no Bol window open.
 			let hasOpenWindow = NSApp.windows.contains { $0.isVisible && $0.styleMask.contains(.titled) }
 			return controller.state == .idle && controller.tasks.isEmpty && !controller.isWorkingInBackground
-				&& !hasOpenWindow
+				&& !hasOpenWindow && !controller.approvals.model.isEditing
 		}
 		updates.announce = { [weak controller] title, detail in
 			controller?.hud.notice(title: title, detail: detail, icon: "arrow.down.circle", hideAfter: 4)
@@ -154,6 +176,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		guard let session else { return }
 		switch action {
 		case .talk: session.controller.talkNow()
+		case .typeRequest: session.controller.typeNow()
 		case .pasteLastDictation: session.controller.pasteLastDictation()
 		case .openBol: Task { @MainActor in session.threads.show() }
 		case .newConversation: session.controller.newConversation()
@@ -242,15 +265,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		let center = DistributedNotificationCenter.default()
 		center.addObserver(forName: Constants.sayNotification, object: nil, queue: .main) { [weak controller] note in
 			guard let text = note.userInfo?["text"] as? String else { return }
+			if note.userInfo?["typed"] != nil {
+				controller?.submit(text: text)
+				return
+			}
 			controller?.inject(text: text, isInstant: note.userInfo?["instant"] as? Bool ?? false)
 		}
 		// Scripted tests drive the menu actions and read the state from the log, no clicking needed.
-		center.addObserver(forName: Constants.actionNotification, object: nil, queue: .main) { [weak controller] note in
-			guard let controller else { return }
+		center.addObserver(forName: Constants.actionNotification, object: nil, queue: .main) {
+			[weak self, weak controller] note in
+			guard let self, let controller else { return }
 			switch note.userInfo?["action"] as? String {
 			case "stop": controller.stopEverything()
 			case "newConversation": controller.newConversation()
 			case "sendToBackground": controller.sendToBackground()
+			case "type": controller.typeNow()
+			case "menu":  // up for a few seconds, for a screenshot
+				let menu = self.session?.statusItem.menu
+				let timer = Timer(timeInterval: 4, repeats: false) { _ in menu?.cancelTracking() }
+				RunLoop.main.add(timer, forMode: .common)
+				self.session?.statusItem.button?.performClick(nil)
+			case "captureCards": controller.approvals.allowCapture()
+			case "showCards": controller.approvals.show()
+			case "editCard": controller.approvals.edit()
+			case "cardNo": controller.approvals.no()  // there's none for Yes: only a real click is one
 			case "stopBackground": controller.stopTasks()
 			case "state": Log.info(message: "dev state: \(controller.debugDescription)")
 			case "requestAccessibility": MacPermission.accessibility.request()
@@ -268,7 +306,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			guard let controller else { return }
 			switch controller.state {
 			case .idle, .starting: break
-			case .listening, .thinking, .speaking: return  // never clobber a real session
+			case .listening, .typing, .thinking, .speaking: return  // never clobber a real session
 			}
 			let info = note.userInfo ?? [:]
 			let seconds = (info["seconds"] as? NSNumber)?.doubleValue ?? Double(info["seconds"] as? String ?? "") ?? 4
@@ -323,6 +361,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		case .listening(.dictation):
 			(title, detail, color) = ("Dictating…", "Pasted where you're typing when it ends", .blue)
 		case .listening: (title, detail, color) = ("Listening…", "Press Enter to send, Esc to cancel", .blue)
+		case .typing: (title, detail, color) = ("Typing…", "Press Return to send, Esc to close", .blue)
 		case .thinking:
 			(title, detail, color) = (
 				"Working…", controller.activity.isEmpty ? "Thinking" : controller.activity, .purple
@@ -371,6 +410,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		header.view = host
 		menu.addItem(header)
 		menu.addItem(.separator())
+		let waiting = controller.approvals.model.cards
+		if !waiting.isEmpty {
+			let cards = item(
+				title: "\(waiting.count) Waiting for You…", action: #selector(showApprovals), symbol: "hand.raised")
+			cards.toolTip = waiting.map(\.title).joined(separator: "\n")
+			menu.addItem(cards)
+			menu.addItem(.separator())
+		}
 
 		// Primary action adapts to the state
 		let (primaryTitle, primarySymbol): (String, String)
@@ -379,17 +426,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		case .listening: (primaryTitle, primarySymbol) = ("Send Now", "arrow.up.circle")
 		case .speaking: (primaryTitle, primarySymbol) = ("Interrupt and Talk", "mic")
 		case .thinking: (primaryTitle, primarySymbol) = ("Add to Current Task", "plus.bubble")
-		case .starting, .idle: (primaryTitle, primarySymbol) = ("Talk to Bol", "mic")
+		case .starting, .idle, .typing: (primaryTitle, primarySymbol) = ("Talk to Bol", "mic")
 		}
 		let primary = item(
 			title: primaryTitle, action: #selector(talkNow), shortcut: config.shortcuts.talk, symbol: primarySymbol)
 		primary.isEnabled = controller.state != .starting
 		menu.addItem(primary)
+		let type = item(
+			title: "Type to Bol…", action: #selector(typeNow), shortcut: config.shortcuts.typeRequest,
+			symbol: "keyboard")
+		type.isEnabled = controller.state != .starting
+		menu.addItem(type)
 
 		let stop = item(title: "Stop", action: #selector(stop), symbol: "stop.circle")
 		switch controller.state {
 		case .listening, .thinking, .speaking: stop.isEnabled = true
-		case .starting, .idle: stop.isEnabled = false
+		case .starting, .idle, .typing: stop.isEnabled = false
 		}
 		menu.addItem(stop)
 		if controller.canSendToBackground {
@@ -523,6 +575,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	}
 
 	@objc private func talkNow() { session?.controller.talkNow() }
+	@objc private func typeNow() {
+		// Once the menu has closed and given the keyboard back.
+		DispatchQueue.main.async { [weak self] in self?.session?.controller.typeNow() }
+	}
+	@objc private func showApprovals() { session?.controller.approvals.show() }
 	@objc private func stop() { session?.controller.stopEverything() }
 	@objc private func newConversation() { session?.controller.newConversation() }
 	@objc private func sendToBackground() { session?.controller.sendToBackground() }

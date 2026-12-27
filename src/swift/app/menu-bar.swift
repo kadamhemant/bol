@@ -48,7 +48,7 @@ final class MenuBarIcon {
 		switch state {
 		case .starting:
 			button?.image = BarsIcon.image(heights: BarsIcon.idle, isDimmed: true)
-		case .idle:
+		case .idle, .typing:
 			smoothed = BarsIcon.idle
 			button?.image = BarsIcon.image(heights: BarsIcon.idle)
 		case .listening:

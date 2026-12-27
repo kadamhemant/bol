@@ -77,7 +77,7 @@ final class GlobalShortcuts {
 	static func isAvailable(action: ShortcutAction, config: Config) -> Bool {
 		switch action {
 		case .pasteLastDictation: return config.dictation.isEnabled
-		case .talk, .openBol, .newConversation: return true
+		case .talk, .typeRequest, .openBol, .newConversation: return true
 		}
 	}
 }

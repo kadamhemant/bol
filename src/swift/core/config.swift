@@ -23,6 +23,8 @@ struct Config: Codable, Equatable {
 	var isProgressSpoken = true
 	/// With nothing new to report, how often Bol says a task is still running.
 	var progressCheckInSeconds = 60.0
+	/// Mac notifications when a task finishes, fails or needs you.
+	var notifications = NotificationMode.whenMissed
 	/// What other apps' sound does while Bol listens or speaks.
 	var otherAudio = OtherAudioBehavior.lower
 	/// What `lower` takes other apps down to: a share of their volume.

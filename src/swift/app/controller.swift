@@ -32,15 +32,18 @@ final class Controller {
 		case starting
 		case idle
 		case listening(ListenMode)
+		/// A request is being typed in the voice bar.
+		case typing
 		case thinking
 		/// Reading a reply aloud; `then` is what to listen for afterwards.
 		case speaking(then: ListenMode?)
 
-		enum Dismissal { case cancelListening, stop, hide }
+		enum Dismissal { case cancelListening, closeTyping, stop, hide }
 
 		var dismissal: Dismissal {
 			switch self {
 			case .listening: return .cancelListening
+			case .typing: return .closeTyping
 			case .thinking, .speaking: return .stop
 			case .starting, .idle: return .hide
 			}
@@ -112,6 +115,7 @@ final class Controller {
 	let brain: BrainBridge
 	let speaker = Speaker()
 	let hud = HUD()
+	let approvals = ApprovalCards()
 	let computer = ComputerControl()
 	let ducker = AudioDucker()
 	let dictationKeys = DictationKeyMonitor()
@@ -142,7 +146,10 @@ final class Controller {
 	/// Something Bol brings back once you're free: a reply or a task's result.
 	struct DeferredSpeech {
 		enum Event {
-			case result(prompt: String, text: String, isError: Bool, jobs: Set<String>, isTask: Bool = false)
+			/// `isQuiet`: shown, not spoken, as it answers something typed.
+			case result(
+				prompt: String, text: String, isError: Bool, jobs: Set<String>, isTask: Bool = false,
+				isQuiet: Bool = false)
 		}
 
 		var results: [Event] = []
@@ -166,7 +173,17 @@ final class Controller {
 			guard !isKeepingAnswers else { return }
 			results.removeAll { event in
 				switch event {
-				case .result(_, _, _, _, let isTask): return !isTask
+				case .result(_, _, _, _, let isTask, _): return !isTask
+				}
+			}
+		}
+
+		/// Answered on its card before it could be asked out loud.
+		mutating func discard(question: String, job: String?) {
+			results.removeAll { event in
+				switch event {
+				case .result(_, let text, _, let owners, let isTask, _):
+					return text == question && (job.map { owners.contains($0) } ?? !isTask)
 				}
 			}
 		}
@@ -180,11 +197,12 @@ final class Controller {
 			// Keep the remaining owners so separate menu stops can retire them one at a time.
 			results = results.compactMap { event in
 				switch event {
-				case .result(let prompt, let text, let isError, let owners, let isTask):
+				case .result(let prompt, let text, let isError, let owners, let isTask, let isQuiet):
 					guard !owners.isDisjoint(with: jobs) else { return event }
 					let remaining = owners.subtracting(jobs)
 					guard !remaining.isEmpty else { return nil }
-					return .result(prompt: prompt, text: text, isError: isError, jobs: remaining, isTask: isTask)
+					return .result(
+						prompt: prompt, text: text, isError: isError, jobs: remaining, isTask: isTask, isQuiet: isQuiet)
 				}
 			}
 			if let announcement, !announcement.jobs.isEmpty {
@@ -224,6 +242,13 @@ final class Controller {
 	/// The latest request whose handoff was announced, and what was said about it.
 	private var announcedSeq = 0
 	private var announcements = SpokenAnnouncements()
+	/// What answers something typed is shown, not spoken: those requests, and the tasks they went to.
+	private var quietSeqs: Set<Int> = []
+	private var quietJobs: Set<String> = []
+	/// The reply in the voice bar was never spoken, so it needs its time on screen.
+	private var isReplyUnspoken = false
+	/// The tasks the last spoken reply was about.
+	private var lastSpokenJobs: Set<String> = []
 	private var deferred = DeferredSpeech()
 	/// What's running, for the spoken updates.
 	private var progress = ProgressTracker()
@@ -255,6 +280,11 @@ final class Controller {
 		hud.model.onVisibilityChange = { [weak self] _ in self?.updateEscKey() }
 		hud.model.onClose = { [weak self] in self?.closeFromHUD() }
 		hud.model.onDrop = { [weak self] urls in self?.attach(files: urls) }
+		hud.model.onSubmit = { [weak self] text in self?.submitTyped(text: text) }
+		hud.onTypingLeft = { [weak self] in self?.closeTyping() }
+		approvals.onAnswer = { [weak self] card, isApproved, edits in
+			self?.answer(card: card, isApproved: isApproved, edits: edits)
+		}
 		// The voice bar would cover what's under it, and invite clicks on itself.
 		computer.onCapturing = { [weak self] isCapturing in self?.hud.setHiddenFromCapture(isHidden: isCapturing) }
 		computer.onSendingKeys = { isSending in HotKey.setAllSuspended(isSuspended: isSending) }
@@ -307,16 +337,62 @@ final class Controller {
 			beginListening(mode: .manual)
 		case .listening:
 			break  // already listening; Enter sends, Esc cancels
+		case .typing:
+			hud.stopTyping()  // what's typed so far stays for next time
+			beginListening(mode: .manual)
 		case .speaking, .starting, .idle, .thinking:
 			stopSpeaking()
 			beginListening(mode: .manual)
 		}
 	}
 
+	/// ⌥⇧J or "Type to Bol…": a field in the voice bar instead of the microphone.
+	func typeNow() {
+		switch state {
+		case .starting: return
+		case .listening: abortListening()
+		case .speaking: stopSpeaking()
+		case .typing, .idle, .thinking: break
+		}
+		hud.model.attachments = pendingFiles
+		state = .typing
+		hud.typing()
+	}
+
+	/// Return in the typed field. From here it's a request like a spoken one, except that its replies are shown.
+	private func submitTyped(text: String) {
+		// Bol can type on this Mac too, and a typed "yes" counts as the user's.
+		guard HandInput.isByHand(.keyDown) else {
+			Log.info(message: "typed request: ignored a Return that wasn't pressed by hand")
+			return
+		}
+		submit(text: text)
+	}
+
+	func submit(text: String) {
+		let text = text.trimmingCharacters(in: .whitespacesAndNewlines)
+		guard !text.isEmpty || !pendingFiles.isEmpty else {
+			closeTyping()
+			return
+		}
+		hud.model.draft = ""
+		hud.stopTyping()
+		state = workingState
+		Log.info(message: "typed: \(Log.size(of: text))")
+		handleRequest(text: text, isTyped: true)
+	}
+
+	private func closeTyping() {
+		guard state == .typing else { return }
+		hud.stopTyping()
+		resumeAfterListening()
+	}
+
 	/// `isKeepingAnswers`: finished replies waiting for the microphone to close are still delivered.
 	func stopEverything(isKeepingAnswers: Bool = false) {
 		pendingFiles = []
 		hud.model.attachments = []
+		hud.stopTyping()
 		// Stop the foreground. Voice Stop also calls stopTasks. Switching threads leaves jobs alone.
 		stops.throughSeq = requestSeq
 		computer.cancel(job: nil)
@@ -382,12 +458,54 @@ final class Controller {
 		let count = stopped.count
 		tasks.removeAll { stops.contains(job: $0.job) }
 		onStateChange?()
+		guard state != .typing else { return }
 		hud.notice(title: count == 1 ? "Task stopped" : "\(count) tasks stopped", icon: "stop.fill", hideAfter: 1.6)
 	}
 
 	/// A follow-up typed into a task in the Threads window.
 	func message(task job: String, text: String) {
-		brain.message(task: job, text: text)
+		let isByHand = HandInput.isByHand(.keyDown) || HandInput.isByHand(.leftMouseUp)
+		brain.message(task: job, text: text, isByHand: isByHand)
+	}
+
+	/// Yes or No on a card. Whoever asked carries on from there; the conversation's answer is a request of its own.
+	func answer(card: Approval, isApproved: Bool, edits: [String: String]) {
+		Log.info(message: "card: \(isApproved ? "yes" : "no")\(edits.isEmpty ? "" : ", with changes")")
+		stopAsking(about: card)
+		Notifications.shared.withdraw(kind: .approval(id: card.id, job: card.job))
+		var seq: Int?
+		if card.job == nil {
+			let isQuiet = quietSeqs.contains(requestSeq)
+			begin(prompt: card.title, isShown: false, isQuiet: isQuiet)
+			seq = requestSeq
+		}
+		if state == .idle {
+			hud.notice(
+				title: isApproved ? "Yes" : "No", detail: card.title, icon: isApproved ? "checkmark" : "xmark",
+				hideAfter: 1.4)
+		}
+		if !brain.answer(approval: card.id, isApproved: isApproved, edits: edits, seq: seq) {
+			if let seq { handleBrain(event: .interrupted(seq: seq)) }
+			approvals.add(card: card)
+			if state != .typing { hud.error(title: "Couldn't answer", detail: "Try again in a moment.") }
+		}
+		onStateChange?()
+	}
+
+	/// The question is answered: Bol stops asking it, or listening for its answer.
+	private func stopAsking(about card: Approval) {
+		deferred.discard(question: card.question, job: card.job)
+		let isAboutThis = card.job.map { lastSpokenJobs.contains($0) } ?? lastSpokenJobs.isEmpty
+		guard isAboutThis else { return }
+		switch state {
+		case .speaking:
+			stopSpeaking()
+			goIdle()
+		case .listening(.followUp) where listening?.commandText.isEmpty == true:
+			abortListening()
+			goIdle()
+		case .starting, .idle, .thinking, .listening, .typing: break
+		}
 	}
 
 	/// Files dropped on the voice bar: they go out with what you say next, so Bol starts listening (or
@@ -402,6 +520,8 @@ final class Controller {
 		switch state {
 		case .listening(.manual), .listening(.followUp):
 			listening?.lastChangeAt = Date()  // more time to say what to do with it
+		case .typing:
+			hud.typing()  // the keyboard may be with the app the files came from
 		case .listening(.dictation):
 			abortListening()
 			beginListening(mode: .manual)
@@ -413,31 +533,37 @@ final class Controller {
 
 	/// Sends what you said to the thread, with any dropped files. Unless you asked Bol to stay with you, it
 	/// works out of sight and comes back when it's done or has a question.
-	private func sendToThread(text: String, isShown: Bool) {
-		NSSound(named: "Pop")?.play()
+	private func sendToThread(text: String, isShown: Bool, isTyped: Bool = false) {
+		if !isTyped { NSSound(named: "Pop")?.play() }
 		let files = pendingFiles
 		pendingFiles = []
 		hud.model.attachments = files  // shown with the request while Bol works on it
 		let isAddedToTask = brainTask == .working
 		let shownText = text.isEmpty ? (files.count == 1 ? files[0].lastPathComponent : "\(files.count) files") : text
-		lastPrompt = shownText
-		activity = ""
-		brainTask = .working
-		isThreadShown = isShown
-		requestSeq += 1
-		announcements = SpokenAnnouncements()
-		follow(id: ProgressTracker.conversationId, name: nil)
+		begin(prompt: shownText, isShown: isShown, isQuiet: isTyped)
 		if isShown {
 			hud.thinking(prompt: shownText, isAddedToTask: isAddedToTask)
 			state = .thinking
 		} else {
 			hud.notice(title: "On it", detail: shownText, icon: "tray.and.arrow.down", hideAfter: 1.4)
 			goIdle(lingerSeconds: 1.4)
-			acknowledgeIfSlow(seq: requestSeq)
+			if !isTyped { acknowledgeIfSlow(seq: requestSeq) }
 		}
 		// A launch failure can call handleBrain synchronously. Set up the UI before sending.
 		brain.say(text: Self.message(text: text, files: files), seq: requestSeq)
 		onStateChange?()
+	}
+
+	/// A new request for the thread, numbered `requestSeq`.
+	private func begin(prompt: String, isShown: Bool, isQuiet: Bool) {
+		lastPrompt = prompt
+		activity = ""
+		brainTask = .working
+		isThreadShown = isShown
+		requestSeq += 1
+		if isQuiet { quietSeqs.insert(requestSeq) }
+		announcements = SpokenAnnouncements()
+		follow(id: ProgressTracker.conversationId, name: nil)
 	}
 
 	/// What the brain receives: one "[Attached file: …]" line per dropped file, then what you said.
@@ -513,12 +639,13 @@ final class Controller {
 	var isBusyTalking: Bool {
 		switch state {
 		case .listening, .speaking: return true
-		case .starting, .idle, .thinking: return false
+		case .starting, .idle, .thinking, .typing: return false
 		}
 	}
 
 	/// Dev-only (defaults BolDevHooks): play a typed request as if it had been dictated, for demo recordings.
 	func inject(text: String, isInstant: Bool = false) {
+		if state == .typing { closeTyping() }
 		if isInstant {
 			// Scripted tests: no typing animation, so requests can land milliseconds apart.
 			stopSpeaking()
@@ -554,6 +681,10 @@ final class Controller {
 			}
 			abortListening()
 			resumeAfterListening()
+		case .closeTyping:
+			pendingFiles = []
+			hud.model.attachments = []
+			closeTyping()
 		case .stop: stopEverything()
 		case .hide: hud.hide()
 		}
@@ -599,6 +730,7 @@ final class Controller {
 		let isWanted: Bool
 		switch state {
 		case .speaking, .thinking, .listening: isWanted = true
+		case .typing: isWanted = false  // the field handles it, and other apps keep theirs
 		case .starting, .idle: isWanted = hud.model.isVisible && !hud.model.isPassive
 		}
 		if isWanted, escKey == nil {
@@ -615,7 +747,7 @@ final class Controller {
 		switch state {
 		case .listening(.dictation): isWanted = false  // Enter belongs to the app you're dictating into
 		case .listening: isWanted = true
-		case .starting, .idle, .thinking, .speaking: isWanted = false
+		case .starting, .idle, .typing, .thinking, .speaking: isWanted = false
 		}
 		if isWanted, enterKeys.isEmpty {
 			enterKeys = [kVK_Return, kVK_ANSI_KeypadEnter].compactMap { key in
@@ -641,7 +773,7 @@ final class Controller {
 			stopSpeaking()
 			hud.replied(reply: lastReplyText, prompt: prompt, hideAfter: readingSeconds(text: lastReply) + 2)
 			goIdle()
-		case .listening, .thinking, .starting, .idle:
+		case .listening, .typing, .thinking, .starting, .idle:
 			closeFromHUD()
 		}
 	}
@@ -651,7 +783,7 @@ final class Controller {
 	private var isMicNeeded: Bool {
 		switch state {
 		case .listening: return true
-		case .starting, .idle, .thinking, .speaking: return false
+		case .starting, .idle, .typing, .thinking, .speaking: return false
 		}
 	}
 
@@ -666,7 +798,7 @@ final class Controller {
 		switch state {
 		case .listening: isTalking = listening?.isRevealed ?? true
 		case .speaking: isTalking = true
-		case .starting, .idle, .thinking: isTalking = false
+		case .starting, .idle, .typing, .thinking: isTalking = false
 		}
 		ducker.setDucked(isDucked: isTalking || isPlayingSample)
 	}
@@ -873,21 +1005,26 @@ final class Controller {
 				}
 				return
 			}
-			if Intent.isBackgroundCommand(text: text) {
-				sendToBackground()
-				return
-			}
-			if Intent.isStopCommand(text: text) {
-				stopEverything()
-				stopTasks()
-				return
-			}
-			// Bol works out of sight unless you ask it to stay with you.
-			if let request = Intent.foregroundRequest(text: text) {
-				sendToThread(text: request, isShown: true)
-			} else {
-				sendToThread(text: Intent.backgroundRequest(text: text) ?? text, isShown: false)
-			}
+			handleRequest(text: text, isTyped: false)
+		}
+	}
+
+	/// What you said or typed to Bol.
+	private func handleRequest(text: String, isTyped: Bool) {
+		if Intent.isBackgroundCommand(text: text) {
+			sendToBackground()
+			return
+		}
+		if Intent.isStopCommand(text: text) {
+			stopEverything()
+			stopTasks()
+			return
+		}
+		// Bol works out of sight unless you ask it to stay with you.
+		if let request = Intent.foregroundRequest(text: text) {
+			sendToThread(text: request, isShown: true, isTyped: isTyped)
+		} else {
+			sendToThread(text: Intent.backgroundRequest(text: text) ?? text, isShown: false, isTyped: isTyped)
 		}
 	}
 
@@ -919,7 +1056,32 @@ final class Controller {
 			// It stays listed until the brain says it's done (a follow-up may be queued).
 			guard let name = tasks.first(where: { $0.job == job })?.name else { return }  // stopped
 			Log.info(message: "task reply\(isError ? " (error)" : "") [\(job)]: \(Log.size(of: text))")
-			deliver(background: .result(prompt: name, text: text, isError: isError, jobs: [job], isTask: true))
+			let isQuiet = quietJobs.contains(job)
+			// Its question, when it has one, was notified with its card.
+			if !approvals.model.cards.contains(where: { $0.job == job }) {
+				notify(
+					kind: .task(job: job), title: isError ? "\(name) didn't work out" : name,
+					body: ReplyFormat.plain(text: text), isShownOnly: isQuiet)
+			}
+			deliver(
+				background: .result(
+					prompt: name, text: text, isError: isError, jobs: [job], isTask: true, isQuiet: isQuiet))
+			onStateChange?()
+		case .approval(let card):
+			let isNew = !approvals.model.cards.contains { $0.id == card.id }
+			approvals.add(card: card)
+			if isNew {
+				Log.info(message: "card: waiting for an answer\(card.job.map { " [\($0)]" } ?? "")")
+				let isQuiet = card.job.map { quietJobs.contains($0) } ?? quietSeqs.contains(requestSeq)
+				// Not what it says: that stays on the card, out of screen sharing.
+				notify(
+					kind: .approval(id: card.id, job: card.job), title: "\(card.name ?? "Bol") needs your yes",
+					body: card.title, isShownOnly: isQuiet)
+			}
+			onStateChange?()
+		case .approvalDone(let id):
+			approvals.remove(id: id)
+			Notifications.shared.withdraw(kind: .approval(id: id, job: nil))
 			onStateChange?()
 		case .skills(let skills):
 			Log.info(message: "skills: \(skills.map(\.name).joined(separator: ", "))")
@@ -947,6 +1109,7 @@ final class Controller {
 				follow(id: job, name: name)
 				progress.note(steps: steps, id: job)
 				guard let index = tasks.firstIndex(where: { $0.job == job }) else {
+					if brainTask == .working, quietSeqs.contains(requestSeq) { quietJobs.insert(job) }
 					tasks.append(RunningTask(job: job, name: name, steps: steps))
 					break
 				}
@@ -997,6 +1160,7 @@ final class Controller {
 		case .restarted(let isComingBack):
 			computer.cancel()
 			stops = ControlStops()
+			approvals.removeAll()  // the next brain sends the ones still waiting
 			brainTask = .idle
 			stopTaskSpeech(jobs: Set(tasks.map(\.job)))
 			deferred.announcement = nil
@@ -1027,6 +1191,8 @@ final class Controller {
 			let jobs = owners.filter { !stops.contains(job: $0) }
 			if !isError, !owners.isEmpty, jobs.isEmpty { return }
 			answeredSeq = max(answeredSeq, seq ?? requestSeq)
+			let isQuiet = quietSeqs.contains(seq ?? requestSeq)
+			if isQuiet { quietJobs.formUnion(jobs) } else { quietJobs.subtract(jobs) }
 			if answeredSeq == requestSeq { deferred.announcement = nil }
 			// Even an error can have a queued turn behind it. Only local launch failures lack an idle.
 			if seq == nil {
@@ -1045,10 +1211,12 @@ final class Controller {
 			}
 			// Finishing a transcript releases the mic before the text arrives.
 			if listening != nil || !isThreadShown {
-				deliver(background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs))
+				deliver(
+					background: .result(prompt: lastPrompt, text: text, isError: isError, jobs: jobs, isQuiet: isQuiet))
 				return
 			}
-			if config.isSilentMode {
+			if config.isSilentMode || isQuiet {
+				hud.model.isReplyToTyped = isQuiet
 				showSilently(text: text)
 			} else {
 				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil, jobs: jobs)
@@ -1085,7 +1253,7 @@ final class Controller {
 	private func showDeferredBackground() {
 		guard !deferred.isEmpty else { return }
 		// Idle can follow a silent answer immediately. Give it time on screen before replacing it.
-		if (config.isSilentMode && hud.model.phase == .replied) || hud.model.phase == .error,
+		if (isReplyUnspoken && hud.model.phase == .replied) || hud.model.phase == .error,
 			let deadline = hud.model.deadline, deadline > Date()
 		{
 			DispatchQueue.main.asyncAfter(deadline: .now() + deadline.timeIntervalSinceNow) { [weak self] in
@@ -1098,10 +1266,10 @@ final class Controller {
 			return
 		}
 		switch event {
-		case .result(let prompt, let text, let isError, let jobs, _):
+		case .result(let prompt, let text, let isError, let jobs, _, let isQuiet):
 			if isError {
 				hud.error(title: "Didn't work out", detail: "\(prompt): \(text)")
-			} else if !config.isSilentMode {
+			} else if !config.isSilentMode, !isQuiet {
 				// Spoken like any reply; the next one waits until Bol is free again.
 				speak(text: text, then: config.isFollowUpEnabled ? .followUp : nil, prompt: prompt, jobs: jobs)
 				return
@@ -1111,12 +1279,24 @@ final class Controller {
 				lastReply = reply
 				lastReplyText = text
 				lastReplyPrompt = prompt
+				lastSpokenJobs = jobs
+				isReplyUnspoken = true
+				hud.model.isReplyToTyped = isQuiet
 				hud.replied(
 					reply: text, prompt: prompt,
 					hideAfter: readingSeconds(text: reply) + 2)
 			}
 			if !deferred.isEmpty { showDeferredBackground() }
 		}
+	}
+
+	/// A Mac notification, if you asked for them or probably missed what Bol said.
+	private func notify(kind: Notifications.Kind, title: String, body: String, isShownOnly: Bool) {
+		let isWanted = config.notifications.shouldNotify(
+			isShownOnly: isShownOnly || config.isSilentMode, isAway: Notifications.isAway)
+		guard isWanted else { return }
+		let text = body.count > 240 ? body.prefix(240) + "…" : body
+		Task { await Notifications.shared.post(kind: kind, title: title, body: text) }
 	}
 
 	// MARK: Spoken updates
@@ -1176,7 +1356,8 @@ final class Controller {
 
 	/// An update isn't a reply: no follow-up listening after it. In silent mode it's only shown.
 	private func say(update text: String, about prompt: String, jobs: Set<String>) {
-		if config.isSilentMode {
+		let isQuiet = jobs.isEmpty ? quietSeqs.contains(requestSeq) : jobs.isSubset(of: quietJobs)
+		if config.isSilentMode || isQuiet {
 			hud.notice(
 				title: "Update", detail: SpeechText.cleaned(text: text), icon: "hourglass",
 				hideAfter: readingSeconds(text: text))
@@ -1217,7 +1398,7 @@ final class Controller {
 
 	private func startDictating() {
 		switch state {
-		case .starting, .listening:
+		case .starting, .listening, .typing:
 			// Bol is already listening to you.
 			dictationKeys.reset()
 			return
@@ -1289,6 +1470,9 @@ final class Controller {
 		let prompt = prompt ?? lastPrompt
 		let current = Speech(prompt: prompt, jobs: jobs)
 		speech = current
+		lastSpokenJobs = jobs
+		isReplyUnspoken = false
+		hud.model.isReplyToTyped = false
 		state = .speaking(then: next)
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
@@ -1328,6 +1512,8 @@ final class Controller {
 		lastReply = SpeechText.cleaned(text: text)
 		lastReplyText = text
 		lastReplyPrompt = lastPrompt
+		lastSpokenJobs = []
+		isReplyUnspoken = true
 		hud.replied(reply: lastReplyText, prompt: lastPrompt, hideAfter: readingSeconds(text: lastReply) + 2)
 		state = workingState
 	}

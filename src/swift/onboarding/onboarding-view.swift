@@ -148,7 +148,7 @@ struct OnboardingView: View {
 				"Press \(ShortcutState.shared.talkText) anywhere and start talking. Pause as much as you like; press Enter to send."
 		case .terms:
 			return
-				"Bol acts on your Mac without asking first. Read what that means, then agree to start."
+				"Bol does most things on your Mac without asking first. Read what that means, then agree to start."
 		}
 	}
 
@@ -705,9 +705,9 @@ private struct TermsStep: View {
 		VStack(alignment: .leading, spacing: 14) {
 			SettingsGroup {
 				point(
-					"Acts without asking", icon: "bolt",
+					"Mostly acts without asking", icon: "bolt",
 					text:
-						"Permission checks are off: Bol runs commands, changes or deletes files, controls apps and sends messages without confirming."
+						"Bol runs commands, changes files and controls apps without confirming. It asks before deleting for good, discarding uncommitted work, or sending, posting or buying, but can't recognize every case, such as clicks in apps and web pages."
 				)
 				point(
 					"You're responsible", icon: "person",

@@ -1,5 +1,4 @@
 import AppKit
-import UserNotifications
 
 /// A published release, as served by agentbol.com/latest.json (website/public/latest.json).
 struct Release: Decodable, Equatable {
@@ -27,7 +26,7 @@ struct Release: Decodable, Equatable {
 /// downloaded and checked in the background (see `UpdateInstaller`), then installed in place and relaunched
 /// once Bol is idle (or right away from "Restart to Update"). When Bol can't update itself (a dev build, or a
 /// folder it can't write to), it falls back to a notification and the menu item that open the DMG.
-final class UpdateChecker: NSObject, ObservableObject, UNUserNotificationCenterDelegate {
+final class UpdateChecker: ObservableObject {
 	enum Status: Equatable {
 		case idle
 		case checking
@@ -70,7 +69,6 @@ final class UpdateChecker: NSObject, ObservableObject, UNUserNotificationCenterD
 	private static let updatedFromKey = "BolUpdatedFromVersion"
 	/// Dev-only override, to try updates against a local feed: `defaults write com.agentbol.bol BolUpdateFeedURL <url>`.
 	static let feedOverrideKey = "BolUpdateFeedURL"
-	fileprivate static let notificationCategory = "update"
 
 	static var currentVersion: String {
 		Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "dev"
@@ -89,13 +87,11 @@ final class UpdateChecker: NSObject, ObservableObject, UNUserNotificationCenterD
 		self.defaults = defaults
 		self.installsUpdates = installsUpdates
 		self.present = present ?? UpdateChecker.postNotification
-		super.init()
 	}
 
 	func start() {
 		// Unbundled runs (swift run, tests) have no build number to compare.
 		guard currentBuild != nil, Bundle.main.bundleIdentifier != nil else { return }
-		UNUserNotificationCenter.current().delegate = self
 		announceFinishedUpdate()
 		let timer = Timer(timeInterval: Constants.updateCheckSeconds, repeats: true) { [weak self] _ in
 			Task { await self?.check() }
@@ -256,39 +252,9 @@ final class UpdateChecker: NSObject, ObservableObject, UNUserNotificationCenterD
 		Log.info(message: "update available: \(release.version) (\(release.build))")
 	}
 
-	/// Asks for notification permission only now that there's something to say.
 	private static func postNotification(release: Release) async -> Bool {
-		let center = UNUserNotificationCenter.current()
-		guard (try? await center.requestAuthorization(options: [.alert, .sound])) == true else { return false }
-		let content = UNMutableNotificationContent()
-		content.title = "Bol \(release.version) is available"
-		content.body = release.notes.map { "\($0) Click to download." } ?? "Click to download the update."
-		content.categoryIdentifier = notificationCategory
-		let request = UNNotificationRequest(identifier: "update-\(release.build)", content: content, trigger: nil)
-		do {
-			try await center.add(request)
-			return true
-		} catch {
-			Log.info(message: "update notification failed: \(error.localizedDescription)")
-			return false
-		}
-	}
-
-	func userNotificationCenter(
-		_ center: UNUserNotificationCenter, didReceive response: UNNotificationResponse,
-		withCompletionHandler completionHandler: @escaping () -> Void
-	) {
-		if response.notification.request.content.categoryIdentifier == Self.notificationCategory {
-			DispatchQueue.main.async { self.openDownload() }
-		}
-		completionHandler()
-	}
-
-	/// Show the banner even though Bol (a menu bar app) counts as frontmost while its menu or windows are open.
-	func userNotificationCenter(
-		_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
-		withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
-	) {
-		completionHandler([.banner, .sound])
+		await Notifications.shared.post(
+			kind: .update(build: release.build), title: "Bol \(release.version) is available",
+			body: release.notes.map { "\($0) Click to download." } ?? "Click to download the update.")
 	}
 }

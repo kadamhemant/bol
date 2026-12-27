@@ -19,8 +19,28 @@ import Testing
 		let settings = ShortcutSettings()
 		#expect(settings.talk?.plainText == "⌘J")
 		#expect(settings.pasteLastDictation?.plainText == "⌥⇧V")
+		#expect(settings.typeRequest?.plainText == "⌥⇧J")
 		#expect(settings.openBol == nil)
 		#expect(settings.newConversation == nil)
+	}
+
+	/// Settings saved before typed requests existed get the new shortcut, unless you already use those keys.
+	@Test func newShortcutNeverTakesKeysYouUse() throws {
+		let decode = { (json: String) in
+			try JSONDecoder().decode(ShortcutSettings.self, from: Data(json.utf8))
+		}
+		#expect(try decode("{}").typeRequest?.plainText == "⌥⇧J")
+		#expect(try decode(#"{"typeRequest": null}"#).typeRequest == nil)
+		var mine = ShortcutSettings()
+		mine.openBol = mine.typeRequest
+		mine.typeRequest = nil
+		var saved = try #require(
+			JSONSerialization.jsonObject(with: JSONEncoder().encode(mine)) as? [String: Any])
+		saved["typeRequest"] = nil
+		let loaded = try JSONDecoder().decode(
+			ShortcutSettings.self, from: JSONSerialization.data(withJSONObject: saved))
+		#expect(loaded.openBol?.plainText == "⌥⇧J")
+		#expect(loaded.typeRequest == nil)
 	}
 
 	@Test func refusesCombinationsThatGetInTheWay() {

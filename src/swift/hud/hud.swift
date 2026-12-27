@@ -6,6 +6,7 @@ import SwiftUI
 /// What the voice bar is showing.
 enum HUDPhase: String, Equatable {
 	case listening  // ⌘J pressed; waiting for / hearing speech
+	case typing  // a request is being typed instead of said
 	case followUp  // listening right after a reply, no ⌘J needed
 	case dictating  // the dictation key is held (or locked); the text is pasted when it ends
 	case transcribing  // batch speech-to-text upload
@@ -21,7 +22,7 @@ enum HUDPhase: String, Equatable {
 	var isSelfDismissing: Bool {
 		switch self {
 		case .replied, .notice, .error: return true
-		case .listening, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
+		case .listening, .typing, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
 			return false
 		}
 	}
@@ -65,6 +66,10 @@ final class HUDModel: ObservableObject {
 	var isPassive = false {
 		didSet { if isPassive != oldValue { onVisibilityChange?(isVisible) } }
 	}
+	/// What's being typed to Bol; kept when the field closes, so it's still there next time.
+	@Published var draft = ""
+	/// The reply on screen answers something typed, so the hint is how to type back.
+	@Published var isReplyToTyped = false
 	/// Files dropped on the bar, sent with the next request.
 	@Published var attachments: [URL] = []
 	/// Files are being dragged somewhere on screen (the bar can take them).
@@ -76,6 +81,8 @@ final class HUDModel: ObservableObject {
 	var inputLevel: () -> Float = { 0 }
 	var outputLevel: () -> Float = { 0 }
 	var onClose: () -> Void = {}
+	/// Return in the typed field.
+	var onSubmit: (String) -> Void = { _ in }
 	/// Files dropped on the bar.
 	var onDrop: ([URL]) -> Void = { _ in }
 }
@@ -212,7 +219,8 @@ private struct BarBackground: View {
 		switch model.phase {
 		case .error: return .red
 		case .notice: return .white.opacity(0.4)
-		case .listening, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .replied, .dropZone:
+		case .listening, .typing, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .replied,
+			.dropZone:
 			return Brand.pink
 		}
 	}
@@ -227,7 +235,7 @@ private struct GlowBorder: View {
 		switch model.phase {
 		case .error:
 			shape.strokeBorder(Color.red.opacity(0.5), lineWidth: 1.2)
-		case .notice, .replied:
+		case .notice, .replied, .typing:
 			shape.strokeBorder(Color.white.opacity(0.10), lineWidth: 1)
 		case .listening, .followUp, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
 			TimelineView(.animation(minimumInterval: 1.0 / 30, paused: !model.isVisible || isReducingMotion)) { ctx in
@@ -254,7 +262,7 @@ private struct GlowBorder: View {
 		case .speaking: return (90, 0.30, 0.6)
 		case .thinking, .transcribing: return (40, 0.30, 0)
 		case .looking: return (120, 0.55, 0)
-		case .replied, .notice, .error: return (40, 0.25, 0)
+		case .replied, .notice, .error, .typing: return (40, 0.25, 0)
 		case .dropZone: return (60, 0.45, 0)
 		}
 	}
@@ -263,7 +271,7 @@ private struct GlowBorder: View {
 		switch model.phase {
 		case .listening, .followUp, .dictating: return model.inputLevel()
 		case .speaking: return model.outputLevel()
-		case .transcribing, .thinking, .looking, .replied, .notice, .error, .dropZone: return 0
+		case .typing, .transcribing, .thinking, .looking, .replied, .notice, .error, .dropZone: return 0
 		}
 	}
 }
@@ -286,6 +294,7 @@ private struct Visual: View {
 	private var kind: String {
 		switch model.phase {
 		case .listening, .followUp, .dictating: return "in"
+		case .typing: return "type"
 		case .speaking: return "out"
 		case .thinking, .transcribing: return "think"
 		case .replied: return "rest"
@@ -306,6 +315,8 @@ private struct Visual: View {
 			VoiceBars(mode: .thinking, level: { 0 }, isPaused: !model.isVisible)
 		case .replied:
 			VoiceBars(mode: .rest, level: { 0 }, isPaused: true)
+		case .typing:
+			symbol(name: "keyboard", color: .white.opacity(0.85), isPulsing: false)
 		case .looking:
 			symbol(name: "eye", color: Brand.pink, isPulsing: true)
 		case .notice:
@@ -415,17 +426,19 @@ private struct BarContent: View {
 
 	private var isShowingTasks: Bool {
 		switch model.phase {
-		case .listening, .followUp, .thinking, .looking, .speaking, .replied, .notice: return true
+		case .listening, .typing, .followUp, .thinking, .looking, .speaking, .replied, .notice: return true
 		case .dictating, .transcribing, .error, .dropZone: return false
 		}
 	}
 
 	private var isShowingAttachments: Bool {
-		[.listening, .followUp, .transcribing, .thinking, .looking].contains(model.phase)
+		[.listening, .typing, .followUp, .transcribing, .thinking, .looking].contains(model.phase)
 	}
 
 	@ViewBuilder private var main: some View {
 		switch model.phase {
+		case .typing:
+			TypedField(model: model)
 		case .listening:
 			if model.text.isEmpty {
 				Text(
@@ -498,6 +511,34 @@ private struct BarContent: View {
 	}
 }
 
+/// Where a request is typed: Return sends, Shift-Return adds a line, Esc closes.
+private struct TypedField: View {
+	@ObservedObject var model: HUDModel
+	@FocusState private var isFocused: Bool
+
+	var body: some View {
+		TextField(
+			model.attachments.isEmpty ? "Ask Bol anything" : "Say what to do with it", text: $model.draft,
+			axis: .vertical
+		)
+		.textFieldStyle(.plain)
+		.font(.system(size: 15.5)).foregroundStyle(.white)
+		.lineLimit(1...8)
+		.frame(width: 460, alignment: .leading)
+		.focused($isFocused)
+		.onSubmit { model.onSubmit(model.draft) }
+		.onKeyPress(keys: [.return], phases: .down) { press in
+			guard press.modifiers.contains(.shift) else { return .ignored }
+			NSApp.keyWindow?.firstResponder?.tryToPerform(
+				#selector(NSResponder.insertNewlineIgnoringFieldEditor(_:)), with: nil)
+			return .handled
+		}
+		.onExitCommand { model.onClose() }
+		.onAppear { DispatchQueue.main.async { isFocused = true } }
+		.accessibilityLabel("Request")
+	}
+}
+
 private struct StatusRow: View {
 	@ObservedObject var model: HUDModel
 
@@ -530,7 +571,7 @@ private struct StatusRow: View {
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(Color.red.opacity(0.95))
 		case .notice:
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white.opacity(0.9))
-		case .listening, .followUp, .dictating, .speaking, .replied, .dropZone:
+		case .listening, .typing, .followUp, .dictating, .speaking, .replied, .dropZone:
 			Text(model.status).font(.system(size: 12.5, weight: .semibold)).foregroundStyle(.white.opacity(0.62))
 		}
 	}
@@ -791,7 +832,7 @@ private struct TrailingAccessory: View {
 		.animation(.easeOut(duration: 0.15), value: model.isHovering)
 	}
 
-	private var isHoverable: Bool { ![.listening, .dictating, .dropZone].contains(model.phase) }
+	private var isHoverable: Bool { ![.listening, .typing, .dictating, .dropZone].contains(model.phase) }
 
 	@ViewBuilder private var hints: some View {
 		HStack(spacing: 5) {
@@ -799,6 +840,9 @@ private struct TrailingAccessory: View {
 			case .listening:
 				KeyHint(keys: [.returnKey], label: "send")
 				KeyHint(keys: [.escape], label: "cancel")
+			case .typing:
+				KeyHint(keys: [.returnKey], label: "send")
+				KeyHint(keys: [.escape], label: "close")
 			case .followUp:
 				KeyHint(keys: [.returnKey], label: "send")
 				KeyHint(keys: [.escape], label: "done")
@@ -810,7 +854,9 @@ private struct TrailingAccessory: View {
 			case .speaking:
 				KeyHint(keys: [.escape], label: "stop")
 			case .replied:
-				if let talk = shortcuts.settings.talk { KeyHint(keys: talk.glyphs, label: "reply") }
+				if let reply = model.isReplyToTyped ? shortcuts.settings.typeRequest : shortcuts.settings.talk {
+					KeyHint(keys: reply.glyphs, label: "reply")
+				}
 				KeyHint(keys: [.escape], label: "close")
 			case .notice, .error, .dropZone:
 				EmptyView()
@@ -972,7 +1018,13 @@ private struct DismissProgress: View {
 /// The panel is a large transparent canvas; only the bar itself takes mouse events.
 final class HUD {
 	let model = HUDModel()
-	private let panel: NSPanel
+	private let panel: KeyboardPanel
+	/// A request is being typed: nothing else takes the bar until it's sent or closed.
+	private(set) var isTyping = false
+	/// The typed field lost the keyboard and nobody came back to it.
+	var onTypingLeft: () -> Void = {}
+	private var typingLeftWork: DispatchWorkItem?
+	private static let typingLeftSeconds = 30.0
 	private var hideWork: DispatchWorkItem?
 	private var orderOutWork: DispatchWorkItem?
 	private var tracker: Timer?
@@ -992,7 +1044,7 @@ final class HUD {
 	private static let canvas = NSSize(width: Bar.maxWidth + 2 * shadowRoom, height: 520 + shadowRoom)
 
 	init() {
-		panel = NSPanel(
+		panel = KeyboardPanel(
 			contentRect: NSRect(origin: .zero, size: Self.canvas),
 			styleMask: [.nonactivatingPanel, .borderless], backing: .buffered, defer: true)
 		panel.isFloatingPanel = true
@@ -1013,6 +1065,13 @@ final class HUD {
 		panel.contentView = host
 		model.isOnScreen = false
 		startDragMonitor()
+		let center = NotificationCenter.default
+		center.addObserver(forName: NSWindow.didResignKeyNotification, object: panel, queue: .main) { [weak self] _ in
+			self?.typingLostKeyboard()
+		}
+		center.addObserver(forName: NSWindow.didBecomeKeyNotification, object: panel, queue: .main) { [weak self] _ in
+			self?.typingLeftWork?.cancel()
+		}
 	}
 
 	deinit {
@@ -1024,6 +1083,32 @@ final class HUD {
 	func listening(status: String = "Listening") {
 		set(phase: .listening, status: status, text: "", context: "")
 		model.deadline = nil
+	}
+
+	/// The field for typing a request. It takes the keyboard without bringing Bol in front of your app.
+	func typing() {
+		isTyping = true
+		set(phase: .typing, status: "Type to Bol", text: "", context: "")
+		panel.takesKeyboard = true
+		panel.makeKey()
+	}
+
+	/// The keyboard goes back to the app you were in. What's shown next is up to the caller.
+	func stopTyping() {
+		guard isTyping else { return }
+		isTyping = false
+		typingLeftWork?.cancel()
+		panel.giveKeyboardBack()
+	}
+
+	private func typingLostKeyboard() {
+		guard isTyping else { return }
+		let work = DispatchWorkItem { [weak self] in
+			if self?.isTyping == true { self?.onTypingLeft() }
+		}
+		typingLeftWork?.cancel()
+		typingLeftWork = work
+		DispatchQueue.main.asyncAfter(deadline: .now() + Self.typingLeftSeconds, execute: work)
 	}
 
 	func followUp(previousReply: String, seconds: TimeInterval) {
@@ -1127,6 +1212,7 @@ final class HUD {
 		case .listening:
 			listening()
 			if !text.isEmpty { transcript(text: text) }
+		case .typing: typing()
 		case .followUp: followUp(previousReply: text, seconds: seconds)
 		case .dictating:
 			dictating(app: context.isEmpty ? nil : context, isLocked: false)
@@ -1151,6 +1237,7 @@ final class HUD {
 	// MARK: Show / hide
 
 	private func set(phase: HUDPhase, status: String, text: String, context: String, isPassive: Bool = false) {
+		guard !isTyping || phase == .typing else { return }
 		model.isPassive = isPassive
 		model.phase = phase
 		model.status = status
@@ -1178,7 +1265,8 @@ final class HUD {
 		orderOutWork = nil
 		switch model.phase {
 		case .followUp, .notice, .error, .replied: break  // these keep their countdown
-		case .listening, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone: model.deadline = nil
+		case .listening, .typing, .dictating, .transcribing, .thinking, .looking, .speaking, .dropZone:
+			model.deadline = nil
 		}
 		if !panel.isVisible {
 			model.isOnScreen = true
@@ -1197,6 +1285,7 @@ final class HUD {
 	}
 
 	func hide(after delay: TimeInterval = 0) {
+		guard !isTyping else { return }
 		hideWork?.cancel()
 		if delay > 0 {
 			model.deadlineTotal = delay
@@ -1335,6 +1424,7 @@ final class HUD {
 			case "open_application": return ("macwindow", s.isEmpty ? "Opening an app" : "Opening \(s)")
 			case "read_clipboard", "write_clipboard": return ("doc.on.clipboard", "Using the clipboard")
 			case "ask_codex": return ("chevron.left.forwardslash.chevron.right", "Asking Codex")
+			case "show_card": return ("hand.raised", "Asking you first")
 			case "report_progress": return ("text.bubble", "Telling you how it's going")
 			case "update_steps": return ("checklist", "Planning the steps")
 			case "wait": return ("hourglass", "Waiting")
