@@ -57,6 +57,11 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
   - "Um" and "uh" are left out, on your Mac. **Polish** (off at first) has Claude fix the grammar too; after 2 seconds
     what you said is pasted as it is.
   - Teach Bol names in Settings → Dictation, or say "Priyanka is spelled P, R, I, Y, A, N, K, A".
+- **Undo:** say "undo that", or pick Undo Changes on a finished task or in the menu. Bol lists what goes back, asks before
+  replacing a file you've changed since, and says what it couldn't put back; an undo can be undone too. It covers files
+  Bol edits, moves, renames or trashes, for 7 days and up to 2 GB of copies, kept in `~/.bol/undo` for you alone. It
+  doesn't cover sent messages, purchases, websites, changes inside apps, files deleted for good, passwords and keys,
+  files over 1 GB, or large files when the disk is nearly full. When a program hides which files it changed, Bol says so.
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
 
 ## Develop
@@ -70,7 +75,7 @@ Needs Bun and the Swift command-line tools. For permissions that survive rebuild
 certificate named "Bol Local Signing" in Keychain Access (or set `BOL_LOCAL_IDENTITY`).
 
 ```
-src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, threads, settings…)
+src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, undo, threads, settings…)
 src/typescript/   the brain: Claude Agent SDK, compiled to one executable
 tests/swift/      Swift Testing suites
 website/          agentbol.com and the update feed (latest.json), a Cloudflare Worker
