@@ -373,7 +373,8 @@ function makeTaskView({ job, line, say }: { job: string; line: Line; say: (text:
 			name.textContent = task.name
 			const { length } = task.steps
 			state.textContent =
-				words[task.status] +
+				// The page and Bol are updated apart: a word this page doesn't know is left out.
+				(words[task.status] ?? '') +
 				(task.status === 'running' && length > 0 ? ` · ${task.stepsDone} of ${length}` : '')
 			bar.hidden = task.status !== 'running' || length === 0
 			bar.max = Math.max(1, length)
