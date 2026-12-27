@@ -4,10 +4,20 @@
 import { mkdir, writeFile } from 'node:fs/promises'
 import { createInterface } from 'node:readline'
 import { cardsSaved } from './approval-card'
-import { BOL_PROMPT, CLAUDE_BINARY, DEFAULT_PROMPT_FILE, MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR } from './constants'
+import {
+	BOL_PROMPT,
+	CLAUDE_BINARY,
+	DEFAULT_PROMPT_FILE,
+	MEMORY_DIR,
+	PHONES_FILE,
+	THREADS_DIR,
+	WORKSPACE_DIR,
+} from './constants'
 import { resolveControl } from './control'
 import { watchCustomServers } from './mcp-config'
-import { Command, describeBadCommand, emit, log } from './protocol'
+import { PhoneAccess } from './phone/phone-access'
+import { Phones } from './phone/phones'
+import { Command, describeBadCommand, emit, log, watchEvents } from './protocol'
 import { Rewriter } from './rewriter'
 import { routinesSaved } from './routine-store'
 import {
@@ -26,6 +36,9 @@ import {
 	settleRoutines,
 	loadTasks,
 	messageTask,
+	messageTaskFromPhone,
+	phoneCards,
+	phoneTasks,
 	planUsed,
 	pruneChanges,
 	reloadCustomServers,
@@ -37,6 +50,7 @@ import {
 	sendApprovals,
 	sendChanges,
 	signInToServer,
+	startPhoneTask,
 	stopTasks,
 	undo,
 } from './session'
@@ -52,6 +66,28 @@ const routines = await loadRoutines()
 await resumeSession()
 await loadApprovals()
 settleRoutines()
+
+const phones = new Phones(PHONES_FILE)
+await phones.load()
+// Connects to nothing until the app says so (`phoneAccess`).
+const phoneAccess = new PhoneAccess({
+	phones,
+	emit,
+	host: {
+		tasks: phoneTasks,
+		cards: phoneCards,
+		start: startPhoneTask,
+		message: messageTaskFromPhone,
+		answer: ({ id, isApproved }) =>
+			answerApproval({ id, isApproved, edits: {}, seq: null, isAlways: false, isFromPhone: true }),
+	},
+})
+const SHOWN_ON_PHONES = new Set(['task', 'progress', 'result', 'approval', 'approvalDone'])
+watchEvents({
+	watcher: ({ type }) => {
+		if (SHOWN_ON_PHONES.has(String(type))) phoneAccess.changed()
+	},
+})
 
 const rewriter = new Rewriter({ reply: (reply) => emit({ type: 'rewritten', ...reply }) })
 const rl = createInterface({ input: process.stdin })
@@ -129,6 +165,21 @@ rl.on('line', async (line) => {
 		case 'planUsage':
 			planUsed({ percent: cmd.percent, limit: cmd.limit })
 			break
+		case 'phoneAccess':
+			phoneAccess.configure({ isEnabled: cmd.isEnabled, relay: cmd.relay, page: cmd.page })
+			break
+		case 'pairPhone':
+			await phoneAccess.pair()
+			break
+		case 'allowPhone':
+			await phoneAccess.allow({ isAllowed: cmd.isAllowed })
+			break
+		case 'cancelPairing':
+			phoneAccess.cancelPairing()
+			break
+		case 'removePhone':
+			await phoneAccess.remove({ id: cmd.id })
+			break
 		case 'controlResult':
 			await resolveControl({ id: cmd.id, text: cmd.text, isError: cmd.isError, images: cmd.images })
 			break
@@ -138,9 +189,10 @@ rl.on('line', async (line) => {
 })
 
 async function quit() {
+	phoneAccess.close()
 	rewriter.close()
 	closeSession()
-	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved(), changesSaved()]) // the next Bol carries on from these
+	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved(), changesSaved(), phones.isSaved()]) // the next Bol carries on from these
 	process.exit(0)
 }
 rl.on('close', quit)
@@ -152,6 +204,7 @@ emit({ type: 'ready' })
 sendApprovals()
 sendChanges()
 setInterval(expireApprovals, 10 * 60_000)
+setInterval(() => phoneAccess.tick(), 60_000)
 setInterval(() => void pruneChanges(), 60 * 60_000)
 resumeTasks()
 routines.send()

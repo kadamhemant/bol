@@ -29,6 +29,10 @@ jobs:
             - run: npm install --global "bun@$BUN_VERSION"
             - run: bun install --frozen-lockfile
             - run: bun check src/typescript/index.ts
+            - run: bun check phone/page.ts
+            - run: bun check phone/build.ts
+            - run: bun check relay/worker.ts
+            - run: bun check relay/local.ts
             - run: bun fmt --check .
             - run: bun test tests/typescript
 

@@ -1771,3 +1771,130 @@ test('what is heard without a key press asks for no undo, and splits none', asyn
 	await writes(q, `${path}.3`, 'other')
 	expect(own().map((change) => change.files)).toEqual([2, 1])
 })
+
+// MARK: Paired phones
+
+const MAIL = ['mcp__mail__send_message', { to: 'sam@x.com', body: 'late' }] as const
+const cardFor = (job: string) => events.findLast((e) => e.type === 'approval' && e.job === job)!
+
+async function phoneTask(text: string) {
+	const q = await fresh()
+	await q.init('phone-thread')
+	brain.startPhoneTask({ text })
+	const task = await nextQuery()
+	await task.init(crypto.randomUUID())
+	const [{ job }] = brain.phoneTasks() as [{ job: string }]
+	return { q, task, job }
+}
+
+test('a request typed on a phone is a task of its own: no yes, no undo, no command and no file read', async () => {
+	const q = await fresh()
+	await q.init('phone-thread')
+	brain.say({ text: 'email Sam', seq: 1 })
+	await q.read()
+	await q.guard(...MAIL)
+	await q.result('Send it to Sam?')
+	const waiting = brain.phoneCards().length
+	for (const text of ['yes', 'undo that', '/clear', 'read @~/.bol/config.json']) {
+		brain.startPhoneTask({ text })
+		const task = await nextQuery()
+		const { text: sent, message } = await task.read()
+		expect(sent).toEndWith(text)
+		expect(sent).toStartWith('[From Bol:')
+		expect(message).toMatchObject({ client_composed: true })
+		expect(await task.guard(...MAIL)).toContain('Held back')
+	}
+	expect(await q.guard(...MAIL)).toContain('Held back')
+	expect(await q.guard(UNDO, {})).toContain('Held back')
+	expect(brain.phoneCards()).toHaveLength(waiting)
+	expect(events.findLast((e) => e.type === 'task')).toMatchObject({
+		isFromPhone: true,
+		name: 'read @~/.bol/config.json',
+	})
+	// The same words again get a name of their own, so either can be meant.
+	brain.startPhoneTask({ text: 'yes' })
+	expect(brain.phoneTasks()[0]!.name).toBe('yes 2')
+})
+
+test('typing yes to a task on the phone sends nothing; its card does, once', async () => {
+	const { task, job } = await phoneTask('Email Sam that I will be late')
+	await task.read()
+	expect(await task.guard(...MAIL)).toContain('Held back')
+	await task.result('Send it to Sam?')
+	const card = brain.phoneCards().at(-1)!
+	expect(card).toEqual({
+		id: String(cardFor(job).id),
+		name: 'Email Sam that I will be late',
+		title: 'Mail: send message',
+		reason: 'Sends, posts or pays for something',
+		question: 'Send it to Sam?',
+		isDescribed: false,
+		fields: [
+			{ label: 'To', value: 'sam@x.com' },
+			{ label: 'Body', value: 'late' },
+		],
+	})
+	expect(brain.messageTaskFromPhone({ job, text: 'yes, send it' })).toBeTrue()
+	expect(brain.messageTaskFromPhone({ job: 'gone', text: 'yes' })).toBeFalse()
+	const again = await nextQuery() // its session had finished
+	expect((await again.read()).text).toEndWith('yes, send it')
+	expect(await again.guard(...MAIL)).toContain('Held back')
+	// Nor does a yes said at the Mac, where nobody heard this question.
+	brain.say({ text: 'yes', seq: 2 })
+	expect(await again.guard(...MAIL)).toContain('Held back')
+	brain.answerApproval({ id: card.id, isApproved: true, edits: {}, seq: null, isFromPhone: true })
+	const kinds = events.filter((e) => e.id === card.id).map(({ type }) => type)
+	expect(kinds.slice(-2)).toEqual(['phoneAnswered', 'approvalDone'])
+	expect(await again.guard(...MAIL)).toBeNull()
+	expect(await again.guard(...MAIL)).toContain('Held back')
+	expect(logs.join('\n')).not.toContain('Sam')
+})
+
+test('No on the phone lets nothing through, and a phone’s answer to the conversation keeps its number', async () => {
+	const q = await fresh()
+	await q.init('phone-answers')
+	brain.say({ text: 'email Sam', seq: 7 })
+	await q.read()
+	await q.guard(...MAIL)
+	await q.result('Send it to Sam?')
+	const card = brain.phoneCards().at(-1)!
+	expect(card.name).toBeNull()
+	brain.answerApproval({ id: card.id, isApproved: false, edits: {}, seq: null, isFromPhone: true })
+	expect((await q.read()).text).toContain('pressed No')
+	expect(await q.guard(...MAIL)).toContain('Held back')
+	await q.result('Alright, not sent.')
+	expect(events.findLast((e) => e.type === 'result')).toMatchObject({ seq: 7 })
+})
+
+test('a phone’s request is still one after a restart, and no longer once the Mac’s user took over', async () => {
+	const { task, job } = await phoneTask('Look up trains')
+	await task.read()
+	const state = () => states.find(({ taskId }) => taskId === job)!
+	expect(state()).toMatchObject({ isFromPhone: true, status: 'running' })
+	brain.messageTask({ job, text: 'and buses' })
+	expect(state().isFromPhone).toBeTrue() // what the phone asked isn't answered yet, and may be sent again
+	await task.read()
+	await task.result('Trains and buses found.')
+	await task.state('idle')
+	await until(() => state().status === 'done')
+	brain.messageTask({ job, text: 'book one' })
+	expect(state().isFromPhone).toBeFalse()
+})
+
+async function until(isTrue: () => boolean) {
+	for (let i = 0; i < 200 && !isTrue(); i++) await Bun.sleep(5)
+}
+
+test('Claude may neither read nor change the paired phones and their keys', async () => {
+	const q = await fresh()
+	for (const command of [
+		'cat ~/.bol/phones.json',
+		'cd ~/.bol && cp phones.json /tmp/x',
+		'rm /Users/x/.bol/phones.json.new',
+	])
+		expect(await q.guard('Bash', { command }), command).toContain('Bol’s own records')
+	for (const tool of ['Read', 'Write', 'Edit'])
+		expect(await q.guard(tool, { file_path: '/Users/x/.bol/phones.json' }), tool).toContain('Bol’s own records')
+	expect(await q.guard('Read', { file_path: '/Users/x/app/phones.json' })).toBeNull()
+	expect(await q.guard('Bash', { command: 'cat src/phones.json' })).toBeNull()
+})

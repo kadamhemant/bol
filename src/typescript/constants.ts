@@ -19,6 +19,8 @@ export const APPROVALS_FILE = join(BOL_DIR, 'approvals.json')
 export const ROUTINES_FILE = join(BOL_DIR, 'routines.json')
 /** What the user chose "Always allow in this routine" for (see routine-store.ts). */
 export const ROUTINE_PERMISSIONS_FILE = join(BOL_DIR, 'routine-permissions.json')
+/** The phones paired with this Mac, and their keys (see phone/phones.ts). */
+export const PHONES_FILE = join(BOL_DIR, 'phones.json')
 /** What Bol changed in the last days, with copies of the files as they were (see changes.ts). */
 export const UNDO_DIR = join(BOL_DIR, 'undo')
 /** Where Bol's Claude Code runs unless Settings picks another folder: its sessions get their own project, apart from yours. */

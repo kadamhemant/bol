@@ -78,6 +78,7 @@ export const TaskStateSchema = z.object({
 	steps: z.array(z.string()).default([]),
 	stepsDone: z.number().default(0),
 	routineId: z.string().nullable().default(null),
+	isFromPhone: z.boolean().default(false),
 	at: z.string(),
 })
 export type TaskState = z.infer<typeof TaskStateSchema>

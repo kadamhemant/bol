@@ -677,10 +677,15 @@ const NEVER =
 /** Bol's own records: what may run by itself, what waits for a yes, and the copies an undo needs. Nothing Claude runs may write them. */
 const CONTROL_FILES = /\b(?:routines|routine-permissions|approvals)\.json\b|(?:\.bol|\.\.)\/+undo\b/
 
+/** The paired phones and their keys: those Claude may not even read. */
+const PHONES_FILE = /\bphones\.json\b/
+
 function touchesControlFiles({ name, input, cwd }: { name: string; input: unknown; cwd: string }): boolean {
 	const { command, file_path } = (input ?? {}) as { command?: unknown; file_path?: unknown }
 	const isNear = (text: string) => text.includes('.bol') || cwd.includes('/.bol')
-	if (typeof command === 'string') return CONTROL_FILES.test(command) && isNear(command)
+	if (typeof command === 'string')
+		return (CONTROL_FILES.test(command) || PHONES_FILE.test(command)) && isNear(command)
+	if (typeof file_path === 'string' && PHONES_FILE.test(file_path) && isNear(file_path)) return true
 	return name !== 'Read' && typeof file_path === 'string' && CONTROL_FILES.test(file_path) && isNear(file_path)
 }
 

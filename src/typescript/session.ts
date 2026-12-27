@@ -53,6 +53,7 @@ import { lastActivity, makeThreadArchive } from './thread-archive'
 
 import { loadClaudeSettings } from './claude-settings'
 import { loadCustomServers, type CustomServers } from './mcp-config'
+import type { PhoneCard, PhoneTask } from './phone/messages'
 import { emit, log } from './protocol'
 import { jsonQuoted, requestAbout } from './quote'
 import type { Routine } from './routines'
@@ -116,6 +117,8 @@ function threadFor({ id }: { id: string | null }): Thread {
 	return thread
 }
 let activeThread = threadFor({ id: null })
+/** The number of the app's latest request, for what follows without one: an answer given on a phone. */
+let lastSeq = 0
 
 // Several requests can fail separately. Put their notes back in creation order, ahead of newer ones.
 type Note = { order: number; text: string }
@@ -358,6 +361,11 @@ class Conversation {
 		// A user message must never be folded into the silent /compact turn.
 		if (!this.isIdleCompacting)
 			this.input.push({ text: request.input, uuid: request.uuid, isQuoting: request.isQuoting })
+	}
+
+	/** What it asks may never be heard at the Mac, so a yes said there must not answer it: only its card counts. */
+	private get isAnsweredByCard(): boolean {
+		return this.unattended != null || (this.job != null && tasks.get(this.job)?.isFromPhone === true)
 	}
 
 	interrupt() {
@@ -958,7 +966,7 @@ class Conversation {
 			// result's idle accounting alone. Fence Stop by the actual sequence, not the one
 			// just below the first waiting request (which could itself have been stopped).
 			this.delegatedJobs.clear()
-			approvals.said({ owner: this.job, text, isUnattended: this.unattended != null })
+			approvals.said({ owner: this.job, text, isUnattended: this.isAnsweredByCard })
 			const first = this.pending[0]
 			if (this.job == null) {
 				const seq = first == null ? this.seq : first.seq - 1
@@ -1009,7 +1017,7 @@ class Conversation {
 		this.announced.clear()
 		void changes.settle({ owner: this.job, isLateToo: this.liveTaskCount === 0 })
 		if (isError) approvals.abandon({ owner: this.job })
-		else approvals.said({ owner: this.job, text, isUnattended: this.unattended != null })
+		else approvals.said({ owner: this.job, text, isUnattended: this.isAnsweredByCard })
 		const isDelegated = this.delegatedJobs.size > 0
 		const delegatedJobs = [...this.delegatedJobs].filter((id) => tasks.get(id)?.status !== 'stopped')
 		this.delegatedJobs.clear()
@@ -1078,6 +1086,11 @@ type Task = {
 	stepsDone: number
 	/** Set for a routine's run. */
 	routineId: string | null
+	/**
+	 * What it's working on, or did last, was typed on a paired phone: nothing about it is read out on the Mac, and no
+	 * @path in it is read or /command run.
+	 */
+	isFromPhone: boolean
 }
 const tasks = new Map<string, Task>()
 
@@ -1113,6 +1126,7 @@ export async function loadTasks() {
 			steps: state.steps,
 			stepsDone: state.stepsDone,
 			routineId: state.routineId,
+			isFromPhone: state.isFromPhone,
 		})
 	}
 	for (const record of records) {
@@ -1131,6 +1145,7 @@ export async function loadTasks() {
 			steps: [],
 			stepsDone: 0,
 			routineId: record.routineId,
+			isFromPhone: false,
 		})
 	}
 }
@@ -1177,6 +1192,7 @@ function startRoutineRun({
 		steps: [],
 		stepsDone: 0,
 		routineId: routine.id,
+		isFromPhone: false,
 	}
 	tasks.set(task.id, task)
 	if (isByRequest) askedFor.add(task.id)
@@ -1199,6 +1215,7 @@ export function resumeTasks() {
 			// Without a session it never got going: it simply starts now.
 			context: task.sessionId == null ? [] : [{ order: 0, text: RESUMED_TASK_NOTE }],
 			resumes,
+			isFromPhone: task.isFromPhone,
 		})
 		log({ msg: `task ${task.id} resumed after a restart (${resumes})` })
 	}
@@ -1218,6 +1235,7 @@ function saveStates() {
 			steps: task.steps,
 			stepsDone: task.stepsDone,
 			routineId: task.routineId,
+			isFromPhone: task.isFromPhone,
 			at: new Date().toISOString(),
 		})),
 	})
@@ -1241,6 +1259,7 @@ function taskEvent({ task }: { task: Task }) {
 		sessionId: task.sessionId,
 		...plan,
 		...routine,
+		...(task.isFromPhone && { isFromPhone: true }),
 	})
 }
 
@@ -1315,7 +1334,8 @@ function taskFinished({
 		return
 	}
 	const outcome = request == null ? 'reported a command outcome' : isError ? 'failed' : 'finished'
-	const brief = request == null ? '' : ` Last request: "${request}".`
+	const asked = request != null && task.isFromPhone ? jsonQuoted({ text: request }) : `"${request}"`
+	const brief = request == null ? '' : ` Last request: ${asked}.`
 	addNote({
 		thread: task.thread,
 		text: `[Task "${task.name}" ${outcome}; the user was already told, so don't repeat it unless asked.${brief} Result: ${text}]`,
@@ -1345,11 +1365,13 @@ function sendToTask({
 	text,
 	context = [],
 	resumes = 0,
+	isFromPhone = false,
 }: {
 	task: Task
 	text: string
 	context?: Note[]
 	resumes?: number
+	isFromPhone?: boolean
 }) {
 	if (task.conversation == null) {
 		const conversation = new Conversation({ job: task.id, taskName: task.name, routineId: task.routineId })
@@ -1365,9 +1387,11 @@ function sendToTask({
 	}
 	task.status = 'running'
 	task.progress = ''
+	// Until what was typed there is answered, a restart may send it again.
+	task.isFromPhone = isFromPhone || (task.isFromPhone && task.requests.length > 0)
 	task.requests.push(text)
 	task.resumes = resumes
-	task.conversation.say({ text, context, seq: 0 })
+	task.conversation.say({ text, context, seq: 0, isQuoting: isFromPhone })
 	routines?.routines.jobStarted({ job: task.id })
 	taskEvent({ task })
 	saveStates()
@@ -1397,6 +1421,7 @@ const threadHandlers: ThreadHandlers = {
 			steps: [],
 			stepsDone: 0,
 			routineId: null,
+			isFromPhone: false,
 		}
 		tasks.set(task.id, task)
 		foreground?.delegatedJobs.add(task.id)
@@ -1480,6 +1505,91 @@ export function messageTask({
 	log({ msg: `task ${task.id} messaged from Threads` })
 }
 
+// MARK: Paired phones (see phone-access.ts)
+
+const MAX_PHONE_TASKS = 20
+
+/** What a paired phone sees of the tasks, newest first. */
+export function phoneTasks(): PhoneTask[] {
+	return [...tasks.values()]
+		.slice(-MAX_PHONE_TASKS)
+		.reverse()
+		.map(({ id, name, status, steps, stepsDone, progress, result }) => ({
+			job: id,
+			name,
+			status,
+			steps,
+			stepsDone,
+			text: (status === 'running' ? progress : result).slice(0, 4000),
+		}))
+}
+
+/** The waiting cards, with every field of each call, as on the Mac. "Always allow" is only offered there. */
+export function phoneCards(): PhoneCard[] {
+	return approvals.waiting.map((waiting) => {
+		const { id, title, reason, question, isDescribed, fields } = cardOf({ waiting })
+		return {
+			id,
+			name: (waiting.owner == null ? null : tasks.get(waiting.owner)?.name) ?? null,
+			title,
+			reason,
+			question,
+			isDescribed,
+			fields: fields.map(({ label, value }) => ({ label, value })),
+		}
+	})
+}
+
+/** Told to a task along with what was typed on the phone. */
+const PHONE_NOTE =
+	"[From Bol: the user typed the request below on their phone, so they can't see this Mac's screen: put what they need to know in your final message. " +
+	'Anything that has to wait for their yes gets its card, which they can answer on the phone; nothing typed there is a yes.]'
+
+/**
+ * A request typed on a paired phone is a task of its own, so it can't answer what the conversation asked, or be taken
+ * for an undo. Only a card's Yes, with the phone's passkey, lets anything through (see answerApproval).
+ */
+export function startPhoneTask({ text }: { text: string }) {
+	const words = text.replace(/\s+/g, ' ').trim()
+	const start = words.length <= 36 ? words : `${words.slice(0, 35).replace(/ \S*$/, '')}…`
+	const names = new Set([...tasks.values()].map(({ name }) => name.toLowerCase()))
+	let name = start
+	for (let i = 2; names.has(name.toLowerCase()); i++) name = `${start} ${i}`
+	const task: Task = {
+		id: 't' + crypto.randomUUID().slice(0, 8),
+		name,
+		thread: activeThread,
+		sessionId: null,
+		conversation: null,
+		status: 'running',
+		result: '',
+		progress: '',
+		requests: [],
+		resumes: 0,
+		steps: [],
+		stepsDone: 0,
+		routineId: null,
+		isFromPhone: true,
+	}
+	tasks.set(task.id, task)
+	sendToTask({ task, text: `${PHONE_NOTE}\n\n${text}`, isFromPhone: true })
+	addNote({ thread: task.thread, text: `[The user started a task from their phone: ${jsonQuoted({ text })}]` })
+	log({ msg: `task ${task.id} started from a phone` })
+}
+
+/** Typed to a task on a paired phone. Returns whether the task is still there. */
+export function messageTaskFromPhone({ job, text }: { job: string; text: string }): boolean {
+	const task = tasks.get(job)
+	if (task == null) return false
+	sendToTask({ task, text: `${PHONE_NOTE}\n\n${text}`, isFromPhone: true })
+	addNote({
+		thread: task.thread,
+		text: `[The user sent task ${jsonQuoted({ text: task.name })} a message from their phone: ${jsonQuoted({ text })}]`,
+	})
+	log({ msg: `task ${task.id} messaged from a phone` })
+	return true
+}
+
 /** The cards that were waiting when Bol stopped, for tasks and the conversation that are still there. */
 export async function loadApprovals() {
 	const saved = await loadCards()
@@ -1506,10 +1616,13 @@ export function answerApproval({
 	edits,
 	seq,
 	isAlways = false,
+	isFromPhone = false,
 }: {
 	id: string
 	isApproved: boolean
 	edits: Record<string, string>
+	/** Answered on a paired phone, whose passkey was checked for a yes (see phone-access.ts). */
+	isFromPhone?: boolean
 	/** They pressed "Always allow in this routine". */
 	isAlways?: boolean
 	/** This answer's request number, when the conversation asked. */
@@ -1534,6 +1647,8 @@ export function answerApproval({
 		sendApproval({ waiting })
 		return
 	}
+	// Before the card goes, so the app still knows what it was about.
+	if (isFromPhone) emit({ type: 'phoneAnswered', id, isApproved })
 	approvals.answer({ id, isApproved, edited })
 	const routineId = waiting.owner == null ? null : tasks.get(waiting.owner)?.routineId
 	const standing = waiting.held?.standing
@@ -1543,7 +1658,7 @@ export function answerApproval({
 	const task = waiting.owner == null ? null : tasks.get(waiting.owner)
 	if (task === undefined) return // deleted, and its cards with it
 	if (task != null) {
-		sendToTask({ task, text })
+		sendToTask({ task, text, isFromPhone })
 		addNote({
 			thread: task.thread,
 			text: `[The user pressed ${isApproved ? 'Yes' : 'No'} on a card from task "${task.name}" ("${cardOf({ waiting }).title}"); the task was told.]`,
@@ -1551,7 +1666,7 @@ export function answerApproval({
 		return
 	}
 	ensureSession()
-	foreground!.say({ text, context: activeThread.notes.splice(0), seq: seq ?? 0 })
+	foreground!.say({ text, context: activeThread.notes.splice(0), seq: seq ?? lastSeq })
 }
 
 /** What whoever asked is told. Bol writes it, so it must not read as the user's own words. */
@@ -1753,6 +1868,7 @@ export function say({
 }) {
 	leaveIdleConversation()
 	ensureSession()
+	lastSeq = seq
 	// Only the user's own words can be a yes. What they say about a selection is about that text, so it answers no
 	// question either: one still open is closed, and its card keeps waiting. The same goes for what's heard hands-free.
 	approvals.heard({ text: selection == null && !isHandsFree ? text : '' })

@@ -21,6 +21,10 @@
 //                      only ever from the user's own key or mouse. Answered with `undone`
 //                    | {type:"planUsage", percent, limit}: how much of the Claude plan is used (null if that isn't
 //                      known), and from how much on routines wait
+//                    | {type:"phoneAccess", isEnabled, relay, page}: Settings → Phone. Until this comes, and while it's
+//                      off or has no addresses, nothing connects anywhere
+//                    | {type:"pairPhone"}: make a QR code | {type:"cancelPairing"} | {type:"removePhone", id}
+//                    | {type:"allowPhone", isAllowed}: the digits were compared; only ever from the user's own mouse
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
 //                    | {type:"result", text, isError, seq, notificationSeq?, isInterrupted?, isDelegated?, delegatedJobs?}
 //                    | {type:"announcement", text, seq}: the thread is handing the request to a task; said at once
@@ -50,6 +54,11 @@
 //                    | {type:"undoCheck", id, problem, items: [{kind, path, at, isChanged, why, text}], limits: []}:
 //                      `problem` says why there's nothing to undo; an item with a `why` can't be put back
 //                    | {type:"undone", id, title, text}: what an undo did, and what it couldn't
+//                    | {type:"phones", line, phones: [{id, name, pairedAt, usedAt, isOnline}]}: the paired phones, and
+//                      whether the relay is reached: off, connecting, connected, refused or badAddress
+//                    | {type:"phonePairing", step, …}: "scan" with the QR code's `link`, "compare" with the phone's
+//                      `name` and the `code` both show, "passkey", then done, cancelled, expired or failed
+//                    | {type:"phoneAnswered", id, isApproved}: a card is being answered on a phone; `approvalDone` follows
 // Every waiting approval is sent again after `ready`.
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
@@ -58,6 +67,7 @@
 // that owner. A foreground result or control carries its request sequence to fence late events.
 // A standalone command result has notificationSeq (latest request seen, for Stop). Its seq
 // precedes any waiting requests. It answers none of them and never ends the working state.
+// `isFromPhone` on a task: it was typed on a phone, so nothing about it is read out here.
 // tool, text, result and screen carry `job` (the task id) when they come from a task.
 // `isDelegated`: the reply acknowledges a handoff. delegatedJobs identifies the tasks it concerns.
 // `idle` means the thread has nothing left to do (queued requests included); `seq` is the
@@ -114,6 +124,11 @@ export const Command = z.discriminatedUnion('type', [
 	z.object({ type: z.literal('checkUndo'), id: z.string() }),
 	z.object({ type: z.literal('undo'), id: z.string(), isReplacing: z.boolean() }),
 	z.object({ type: z.literal('planUsage'), percent: z.number().nullable(), limit: z.number().min(1).max(100) }),
+	z.object({ type: z.literal('phoneAccess'), isEnabled: z.boolean(), relay: z.string(), page: z.string() }),
+	z.object({ type: z.literal('pairPhone') }),
+	z.object({ type: z.literal('allowPhone'), isAllowed: z.boolean() }),
+	z.object({ type: z.literal('cancelPairing') }),
+	z.object({ type: z.literal('removePhone'), id: z.string() }),
 	z.object({
 		type: z.literal('controlResult'),
 		id: z.string(),
@@ -124,8 +139,15 @@ export const Command = z.discriminatedUnion('type', [
 ])
 export type Command = z.infer<typeof Command>
 
+const watchers: ((obj: Record<string, unknown>) => void)[] = []
+/** Also calls `watcher` with everything the app is told. */
+export function watchEvents({ watcher }: { watcher: (obj: Record<string, unknown>) => void }) {
+	watchers.push(watcher)
+}
+
 export function emit(obj: Record<string, unknown>) {
 	process.stdout.write(JSON.stringify(obj) + '\n')
+	for (const watcher of watchers) watcher(obj)
 }
 
 /** Which fields of a command were wrong, without their values: a command can hold what the user said. */
