@@ -1734,15 +1734,31 @@ function leaveIdleConversation() {
 	resetSession()
 }
 
-/** `selection`: text the user selected in another app and asked this about. */
-export function say({ text, seq, selection, app }: { text: string; seq: number; selection?: string; app?: string }) {
+/**
+ * `selection`: text the user selected in another app and asked this about.
+ * `isHandsFree`: heard without a key press, so it may not have been the user who said it.
+ */
+export function say({
+	text,
+	seq,
+	selection,
+	app,
+	isHandsFree = false,
+}: {
+	text: string
+	seq: number
+	selection?: string
+	app?: string
+	isHandsFree?: boolean
+}) {
 	leaveIdleConversation()
 	ensureSession()
 	// Only the user's own words can be a yes. What they say about a selection is about that text, so it answers no
-	// question either: one still open is closed, and its card keeps waiting.
-	approvals.heard({ text: selection == null ? text : '' })
-	// A yes carries on with what was asked; anything else is a new request, undone by itself.
-	if (selection != null || !isYes({ text })) changes.begin({ owner: null })
+	// question either: one still open is closed, and its card keeps waiting. The same goes for what's heard hands-free.
+	approvals.heard({ text: selection == null && !isHandsFree ? text : '' })
+	// A yes carries on with what was asked; anything else is a new request, undone by itself. Not when it's heard
+	// hands-free: whoever said it, the user's next "undo that" still covers all of what they asked for.
+	if (!isHandsFree && (selection != null || !isYes({ text }))) changes.begin({ owner: null })
 	foreground!.say({
 		text: selection == null ? text : requestAbout({ text, selection, app }),
 		context: activeThread.notes.splice(0),

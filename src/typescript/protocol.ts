@@ -71,6 +71,7 @@ export const Command = z.discriminatedUnion('type', [
 		text: z.string(),
 		seq: z.number().optional(),
 		selection: z.string().optional(),
+		isHandsFree: z.boolean().optional(),
 		app: z.string().optional(),
 	}),
 	z.object({

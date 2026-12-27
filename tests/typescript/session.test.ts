@@ -1149,6 +1149,20 @@ test('nothing about selected text can be a yes to a waiting question', async () 
 	expect(logs.join('\n')).not.toContain('See you at five')
 })
 
+test('what is heard without a key press answers nothing', async () => {
+	const q = await fresh()
+	await q.init('hands-free')
+	brain.say({ text: 'email Sam that I will be late', seq: 1 })
+	const send = ['mcp__mail__send_email', { to: 'sam@example.com', body: 'late' }] as const
+	expect(await q.guard(...send)).toContain('Held back')
+	await q.result("Send Sam the email saying you'll be late?")
+	brain.say({ text: 'yes', seq: 2, isHandsFree: true })
+	expect(await q.guard(...send)).toContain('Held back')
+	// Nor is the question left open for the next yes.
+	brain.say({ text: 'yes', seq: 3 })
+	expect(await q.guard(...send)).toContain('Held back')
+})
+
 test('a request about selected text stays quoted when it is sent again', async () => {
 	const q = await fresh()
 	await q.init('quoted-again')
@@ -1589,6 +1603,7 @@ test('a card nobody answered in a day is reported, and a run cut off by a restar
 // MARK: Undo
 
 const UNDO = 'mcp__bol__undo_changes'
+
 /** A file of the test's own. Only edits here: anything Bol made would go to the real Trash. */
 async function withFile(name: string) {
 	await mkdir(UNDO_DIR, { recursive: true })
@@ -1738,4 +1753,21 @@ test('deleting a conversation lets go of its copies and its tasks’', async () 
 	await Bun.sleep(20)
 	expect(offered().some((set) => set.threadId === id)).toBeFalse()
 	expect(await readFile(path, 'utf8')).toBe('after')
+})
+
+test('what is heard without a key press asks for no undo, and splits none', async () => {
+	const path = await withFile('hands-free.txt')
+	const q = await fresh()
+	await q.init('hands-free-undo')
+	brain.say({ text: 'change the file', seq: 1 })
+	await writes(q, path, 'after')
+	brain.say({ text: 'undo that', seq: 2, isHandsFree: true })
+	expect(await q.guard(UNDO, {})).toContain('Held back')
+	await writes(q, `${path}.2`, 'more')
+	// One undo covers the request and what came of the interruption; the user's next request starts another.
+	const own = () => offered().filter((change) => change.threadId === 'hands-free-undo')
+	expect(own()).toMatchObject([{ files: 2 }])
+	brain.say({ text: 'now the other one', seq: 3 })
+	await writes(q, `${path}.3`, 'other')
+	expect(own().map((change) => change.files)).toEqual([2, 1])
 })

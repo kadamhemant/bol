@@ -66,7 +66,13 @@ rl.on('line', async (line) => {
 	}
 	switch (cmd.type) {
 		case 'say':
-			say({ text: cmd.text, seq: cmd.seq ?? 0, selection: cmd.selection, app: cmd.app })
+			say({
+				text: cmd.text,
+				seq: cmd.seq ?? 0,
+				selection: cmd.selection,
+				app: cmd.app,
+				isHandsFree: cmd.isHandsFree,
+			})
 			break
 		case 'rewrite':
 			await rewriter.rewrite(cmd)
