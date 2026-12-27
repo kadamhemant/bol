@@ -1369,6 +1369,7 @@ test('every field is on the card, and text a call holds twice is not half editab
 
 const { routinesSaved } = await import('../../src/typescript/routine-store')
 async function withRoutines() {
+	await routinesSaved() // an earlier test's save would bring its routines back
 	await Promise.all([ROUTINES_FILE, ROUTINE_PERMISSIONS_FILE].map((file) => writeFile(file, '')))
 	const service = await brain.loadRoutines()
 	return { service, q: await fresh() }
