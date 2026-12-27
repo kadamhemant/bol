@@ -17,6 +17,8 @@ struct ThreadsActions {
 	var messageTask: (_ taskId: String, _ text: String) -> Void = { _, _ in }
 	/// The user is deleting this thread: the brain lets go of it before its files go.
 	var forgetThread: (_ sessionId: String) -> Void = { _ in }
+	/// Shows what undoing these changes would put back, and asks.
+	var undo: (ChangeSet) -> Void = { _ in }
 	var openSettings: () -> Void = {}
 	/// The tasks working now, and how far along they are; nil if there's no brain to ask.
 	var runningTasks: (() -> [RunningTask])?
@@ -26,6 +28,7 @@ struct ThreadsActions {
 struct ThreadsView: View {
 	@ObservedObject var store: ThreadStore
 	@ObservedObject var routines: RoutinesModel
+	@ObservedObject var undo: UndoModel
 	@ObservedObject private var shortcuts = ShortcutState.shared
 	var actions = ThreadsActions()
 	@FocusState private var isSearchFocused: Bool
@@ -264,6 +267,13 @@ struct ThreadsView: View {
 						}
 					}
 					.font(UI.caption).foregroundStyle(.secondary)
+					if !isLive, let changes = undo.latest(job: task.id) {
+						Button(changes.actionTitle) { actions.undo(changes) }
+							.buttonStyle(SubtleButtonStyle())
+							.help(
+								"Shows the \(changes.files == 1 ? "file" : "\(changes.files) files") it’s about before anything happens"
+							)
+					}
 				}
 				Text(
 					"\(task.routineId == nil ? "Task" : "Routine’s run") · started \(Format.dateTime(date: task.startedAt))"
@@ -541,11 +551,13 @@ private struct LiveDot: View {
 final class ThreadsWindowController: NSObject, NSWindowDelegate {
 	private let store: ThreadStore
 	private let routines: RoutinesModel
+	private let undo: UndoModel
 	private let actions: ThreadsActions
 	private var window: NSWindow?
 
-	@MainActor init(routines: RoutinesModel, actions: ThreadsActions) {
+	@MainActor init(routines: RoutinesModel, undo: UndoModel, actions: ThreadsActions) {
 		self.routines = routines
+		self.undo = undo
 		store = ThreadStore()
 		store.runningTasks = actions.runningTasks
 		self.actions = actions
@@ -557,7 +569,7 @@ final class ThreadsWindowController: NSObject, NSWindowDelegate {
 		if window == nil {
 			let w = NSWindow(
 				contentViewController: NSHostingController(
-					rootView: ThreadsView(store: store, routines: routines, actions: actions)))
+					rootView: ThreadsView(store: store, routines: routines, undo: undo, actions: actions)))
 			w.title = "Bol"
 			w.styleMask = [.titled, .closable, .miniaturizable, .resizable, .fullSizeContentView]
 			w.titlebarAppearsTransparent = true

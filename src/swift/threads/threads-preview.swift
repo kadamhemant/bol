@@ -29,8 +29,11 @@ enum ThreadsPreview {
 				)
 			}
 			let controller = NSHostingController(
-				rootView: ThreadsView(store: store, routines: .sample(), actions: ThreadsActions())
-					.environment(\.colorScheme, .dark))
+				rootView: ThreadsView(
+					store: store, routines: .sample(), undo: .sample(jobs: store.tasks.map(\.id)),
+					actions: ThreadsActions()
+				)
+				.environment(\.colorScheme, .dark))
 			let window = NSWindow(contentViewController: controller)
 			window.styleMask = [.titled, .closable, .resizable, .fullSizeContentView]
 			window.titlebarAppearsTransparent = true
@@ -47,6 +50,7 @@ enum ThreadsPreview {
 			window.close()
 		}
 		store.stop()
+		UndoPreview.render(to: directory)
 	}
 
 	@MainActor private static func wait(until isDone: () -> Bool) {

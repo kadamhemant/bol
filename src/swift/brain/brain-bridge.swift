@@ -33,6 +33,10 @@ final class BrainBridge {
 		case routines([Routine], isPlanPaused: Bool)
 		/// Something about a routine (nil: about several) you should know.
 		case routineNotice(id: String?, title: String, text: String)
+		/// What Bol changed that can be undone, after `ready` and whenever that changes.
+		case changes([ChangeSet])
+		case undoCheck(UndoCheck)
+		case undone(UndoOutcome)
 		/// Something waits for your yes on a card (sent again whenever the brain starts).
 		case approval(Approval)
 		case approvalDone(id: String)
@@ -254,6 +258,14 @@ final class BrainBridge {
 	func act(routine id: String, action: Routine.Action, key: String?) {
 		send(command: .routine(id: id, action: action, key: key))
 	}
+	/// Asks what undoing those changes would do; `undoCheck` answers.
+	func check(undo id: String) {
+		send(command: .checkUndo(id: id))
+	}
+	/// `isReplacing`: also where a file changed since. `undone` answers.
+	func undo(changes id: String, isReplacing: Bool) {
+		send(command: .undo(id: id, isReplacing: isReplacing))
+	}
 	/// Routines wait from `limit` percent of the Claude plan on; nil when nobody knows how much is used.
 	func tell(planUsed percent: Double?, limit: Double) {
 		guard process != nil else { return }  // not worth starting one for
@@ -300,6 +312,8 @@ final class BrainBridge {
 		case messageTask(job: String, text: String, isByHand: Bool)
 		case answerApproval(id: String, answer: ApprovalCards.Answer, seq: Int?)
 		case routine(id: String, action: Routine.Action, key: String?)
+		case checkUndo(id: String)
+		case undo(id: String, isReplacing: Bool)
 		case planUsage(percent: Double?, limit: Double)
 		case stopTasks(jobs: [String]?)
 		case mcpSignIn(name: String)
@@ -312,7 +326,7 @@ final class BrainBridge {
 
 		private enum Key: String, CodingKey {
 			case type, text, job, jobs, seq, id, isError, images, sessionId, name, isByHand, isApproved, edits,
-				isAlways, action, key, percent, limit, selection, app, mode, instruction
+				isAlways, action, key, percent, limit, selection, app, mode, instruction, isReplacing
 		}
 
 		func encode(to encoder: Encoder) throws {
@@ -353,6 +367,13 @@ final class BrainBridge {
 				try container.encode(id, forKey: .id)
 				try container.encode(action, forKey: .action)
 				try container.encodeIfPresent(key, forKey: .key)
+			case .checkUndo(let id):
+				try container.encode("checkUndo", forKey: .type)
+				try container.encode(id, forKey: .id)
+			case .undo(let id, let isReplacing):
+				try container.encode("undo", forKey: .type)
+				try container.encode(id, forKey: .id)
+				try container.encode(isReplacing, forKey: .isReplacing)
 			case .planUsage(let percent, let limit):
 				try container.encode("planUsage", forKey: .type)
 				try container.encode(percent, forKey: .percent)
@@ -404,6 +425,9 @@ final class BrainBridge {
 		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?, isRoutine: Bool)
 		case routines([Routine], isPlanPaused: Bool)
 		case routineNotice(id: String?, title: String, text: String)
+		case changes([ChangeSet])
+		case undoCheck(UndoCheck)
+		case undone(UndoOutcome)
 		case approval(Approval)
 		case approvalDone(id: String)
 		case skills([Skill])
@@ -415,14 +439,15 @@ final class BrainBridge {
 		private enum Kind: String, Decodable {
 			case ready, tool, announcement, progress, text, result, idle, control, cancelControl, tasksStopped,
 				mcpStatus, screen,
-				task, routines, routineNotice, approval, approvalDone, skills, mcpSignIn,
+				task, routines, routineNotice, changes, undoCheck, undone, approval, approvalDone, skills, mcpSignIn,
 				mcpSignInDone, rewritten, log
 		}
 		private enum Key: String, CodingKey {
 			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
 				seq, notificationSeq,
 				action, servers,
-				problems, status, skills, url, error, steps, stepsDone, routineId, routines, isPlanPaused, title
+				problems, status, skills, url, error, steps, stepsDone, routineId, routines, isPlanPaused, title,
+				changes
 		}
 
 		init(from decoder: Decoder) throws {
@@ -481,6 +506,9 @@ final class BrainBridge {
 				self = .routineNotice(
 					id: try c.decodeIfPresent(String.self, forKey: .id),
 					title: try c.decode(String.self, forKey: .title), text: try c.decode(String.self, forKey: .text))
+			case .changes: self = .changes(try c.decode([ChangeSet].self, forKey: .changes))
+			case .undoCheck: self = .undoCheck(try UndoCheck(from: decoder))
+			case .undone: self = .undone(try UndoOutcome(from: decoder))
 			case .approval: self = .approval(try Approval(from: decoder))
 			case .approvalDone: self = .approvalDone(id: try c.decode(String.self, forKey: .id))
 			case .skills: self = .skills(try c.decode([Skill].self, forKey: .skills))
@@ -568,6 +596,9 @@ final class BrainBridge {
 			onEvent?(.routines(routines, isPlanPaused: isPlanPaused))
 		case .routineNotice(let id, let title, let text):
 			onEvent?(.routineNotice(id: id, title: title, text: text))
+		case .changes(let changes): onEvent?(.changes(changes))
+		case .undoCheck(let check): onEvent?(.undoCheck(check))
+		case .undone(let outcome): onEvent?(.undone(outcome))
 		case .approval(let card): onEvent?(.approval(card))
 		case .approvalDone(let id): onEvent?(.approvalDone(id: id))
 		case .skills(let skills): onEvent?(.skills(skills))

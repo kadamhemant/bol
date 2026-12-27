@@ -143,6 +143,7 @@ final class Controller {
 	let dictationKeys = DictationKeyMonitor()
 	let dictations = DictationHistory()
 	let routines = RoutinesModel(fetch: PlanUsage.fetch)
+	let undo = UndoModel()
 
 	/// Fired on every state or activity change (menu bar icon + menu).
 	var onStateChange: (() -> Void)?
@@ -317,6 +318,8 @@ final class Controller {
 		}
 		routines.model = { [weak self] in self?.config.claudeModel ?? .opus }
 		routines.onAct = { [weak self] id, action, key in self?.brain.act(routine: id, action: action, key: key) }
+		undo.onCheck = { [weak self] id in self?.brain.check(undo: id) }
+		undo.onUndo = { [weak self] id, isReplacing in self?.brain.undo(changes: id, isReplacing: isReplacing) }
 		routines.onPlanUsed = { [weak self] percent in
 			guard let self else { return }
 			self.brain.tell(planUsed: percent, limit: self.config.routinePlanLimit)
@@ -1191,6 +1194,9 @@ final class Controller {
 			}
 		case .routines(let list, let isPlanPaused):
 			routines.update(routines: list, isPlanPaused: isPlanPaused)
+		case .changes(let changes): undo.update(changes: changes)
+		case .undoCheck(let check): undo.checked(check)
+		case .undone(let outcome): undo.undone(outcome)
 		case .routineNotice(let id, let title, let text):
 			Log.info(message: "routine notice\(id.map { " [\($0)]" } ?? ""): \(Log.size(of: text))")
 			notify(kind: .routine(id: id), title: title, body: text, isShownOnly: false)
@@ -1261,6 +1267,7 @@ final class Controller {
 			}
 			stops = ControlStops()
 			approvals.removeAll()  // the next brain sends the ones still waiting
+			undo.brainStopped()
 			brainTask = .idle
 			stopTaskSpeech(jobs: Set(tasks.map(\.job)))
 			deferred.announcement = nil

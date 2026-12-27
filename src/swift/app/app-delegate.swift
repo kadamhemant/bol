@@ -10,6 +10,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		let controller: Controller
 		let settings: SettingsWindowController
 		let threads: ThreadsWindowController
+		let undo: UndoWindowController
 		let onboarding: OnboardingWindowController
 		let icon: MenuBarIcon
 	}
@@ -107,8 +108,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		onboarding.model.onFinish = { [weak self] in self?.onboardingFinished() }
 
 		let settings = SettingsWindowController(model: model)
+		let undo = UndoWindowController(model: controller.undo)
 		let threads = ThreadsWindowController(
 			routines: controller.routines,
+			undo: controller.undo,
 			actions: ThreadsActions(
 				talk: { [weak controller] in controller?.talkNow() },
 				newConversation: { [weak controller] in
@@ -119,10 +122,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				continueThread: { [weak controller] id in controller?.continueConversation(sessionId: id) },
 				messageTask: { [weak controller] id, text in controller?.message(task: id, text: text) },
 				forgetThread: { [weak controller] id in controller?.forgetThread(sessionId: id) },
+				undo: { set in undo.show(set) },
 				openSettings: { [weak settings] in settings?.show() },
 				runningTasks: { [weak controller] in controller?.tasks ?? [] }))
 		let session = Session(
-			statusItem: statusItem, controller: controller, settings: settings, threads: threads,
+			statusItem: statusItem, controller: controller, settings: settings, threads: threads, undo: undo,
 			onboarding: onboarding, icon: icon)
 		ThreadStore.keepThreads()
 		self.session = session
@@ -320,6 +324,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				case "editCard": controller.approvals.edit()
 				case "cardNo": controller.approvals.no()  // there's none for Yes: only a real click is one
 				case "stopBackground": controller.stopTasks()
+				case "undo": MainActor.assumeIsolated { self.undoChanges() }  // only shows it: Undo takes a real click
 				case "state": Log.info(message: "dev state: \(controller.debugDescription)")
 				case "requestAccessibility": MacPermission.accessibility.request()
 				case "requestScreenRecording": MacPermission.screenRecording.request()
@@ -531,6 +536,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 			symbol: "square.and.pencil")
 		newConversation.isEnabled = controller.state != .starting  // the brain only runs once Bol has started
 		menu.addItem(newConversation)
+		if let latest = controller.undo.latest {
+			let undo = item(
+				title: latest.actionTitle, action: #selector(undoChanges),
+				symbol: latest.isPutBack ? "arrow.uturn.forward" : "arrow.uturn.backward")
+			let files = latest.files == 1 ? "1 file" : "\(latest.files) files"
+			undo.toolTip =
+				latest.name.map { "The \(files) the task “\($0)” changed" } ?? "The last \(files) Bol changed"
+			menu.addItem(undo)
+		}
 		let silent = item(
 			title: "Silent Mode", action: #selector(toggleSilent),
 			symbol: config.isSilentMode ? "speaker.slash" : "speaker.wave.2")
@@ -652,6 +666,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 	@objc private func openSettings() { session?.settings.show() }
 
 	@MainActor @objc private func openThreads() { session?.threads.show() }
+
+	@MainActor @objc private func undoChanges() {
+		guard let session, let latest = session.controller.undo.latest else { return }
+		session.undo.show(latest)
+	}
 
 	@MainActor @objc private func openTask(_ sender: NSMenuItem) {
 		session?.threads.show(taskId: sender.representedObject as? String)
