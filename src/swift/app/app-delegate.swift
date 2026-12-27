@@ -81,6 +81,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 		let model = SettingsModel(config: config, isPersisting: true)
 		model.dictations = controller.dictations
 		model.routines = controller.routines
+		model.phones = controller.phones
 		model.onChange = { [weak self, weak controller] config in
 			controller?.reloadConfig(config: config)
 			self?.applyShortcuts(config: config)

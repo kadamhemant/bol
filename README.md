@@ -62,6 +62,9 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
   Bol edits, moves, renames or trashes, for 7 days and up to 2 GB of copies, kept in `~/.bol/undo` for you alone. It
   doesn't cover sent messages, purchases, websites, changes inside apps, files deleted for good, passwords and keys,
   files over 1 GB, or large files when the disk is nearly full. When a program hides which files it changed, Bol says so.
+- **Your phone (off, and not finished):** follow tasks, start them and answer cards from a phone, with Face ID or a
+  fingerprint for every Yes. It needs a relay and a page you put up yourself, has only been tried on one Mac, and has no
+  notifications yet. [How it works and what it protects against](docs/phone-access.md).
 - **Threads and memory:** every conversation and step, kept in `~/.bol`.
 
 ## Develop
@@ -75,9 +78,12 @@ Needs Bun and the Swift command-line tools. For permissions that survive rebuild
 certificate named "Bol Local Signing" in Keychain Access (or set `BOL_LOCAL_IDENTITY`).
 
 ```
-src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, undo, threads, settings…)
+src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, undo, phone, threads, settings…)
 src/typescript/   the brain: Claude Agent SDK, compiled to one executable
-tests/swift/      Swift Testing suites
+phone/            the phone's page
+relay/            passes encrypted messages between a Mac and its phones; for Cloudflare Workers, not deployed
+docs/             how phone access works, and what it protects against
+tests/            Swift Testing suites, and the brain's, relay's and phone line's tests
 website/          agentbol.com and the update feed (latest.json), a Cloudflare Worker
 assets/           app icon, entitlements, DMG window design
 ```

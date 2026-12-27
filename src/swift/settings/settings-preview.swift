@@ -12,6 +12,7 @@ enum SettingsPreview {
 		for pane in Pane.allCases {
 			let model = SettingsModel(config: Config())
 			model.routines = .sample()
+			samplePhones(model: model)
 			let content: AnyView
 			switch pane {
 			case .assistant: content = AnyView(AssistantPane(model: model))
@@ -19,6 +20,7 @@ enum SettingsPreview {
 			case .listening: content = AnyView(ListeningPane(model: model))
 			case .dictation: content = AnyView(DictationPane(model: model, history: model.dictations))
 			case .routines: content = AnyView(RoutinesPane(model: model, routines: model.routines))
+			case .phone: content = AnyView(PhonePane(model: model, phones: model.phones))
 			case .shortcuts: content = AnyView(ShortcutsPane(model: model))
 			case .memory: content = AnyView(MemoryPane(model: model))
 			case .general: content = AnyView(GeneralPane(model: model))
@@ -41,10 +43,23 @@ enum SettingsPreview {
 		renderWindow(to: directory)
 	}
 
+	@MainActor private static func samplePhones(model: SettingsModel) {
+		model.config.phone = PhoneSettings(
+			isEnabled: true, relayAddress: "wss://relay.example.com", pageAddress: "https://phone.example.com")
+		let used = Date(timeIntervalSinceNow: -3 * 86_400)
+		model.phones.update(
+			status: PhoneStatus(
+				line: .connected,
+				phones: [PairedPhone(id: "p1", name: "iPhone", pairedAt: used, usedAt: used, isOnline: false)]))
+		model.phones.update(
+			pairing: .scan(link: "https://phone.example.com/#an-example", until: Date(timeIntervalSinceNow: 300)))
+	}
+
 	/// The real window, built the way SettingsWindowController builds it, on each pane.
 	@MainActor private static func renderWindow(to directory: String) {
 		let model = SettingsModel(config: Config())
 		model.routines = .sample()
+		samplePhones(model: model)
 		model.checkEngine()
 		let deadline = Date().addingTimeInterval(15)
 		while model.engine == nil, Date() < deadline { RunLoop.current.run(until: Date().addingTimeInterval(0.1)) }

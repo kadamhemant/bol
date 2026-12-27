@@ -62,6 +62,8 @@ final class SettingsModel: ObservableObject {
 	var dictations = DictationHistory()
 	/// The routines (the controller's), for Settings → Routines.
 	var routines = RoutinesModel()
+	/// The paired phones (the controller's), for Settings → Phone.
+	var phones = PhonesModel()
 
 	// Voice
 	@Published private(set) var keyValidations: [APIKeyID: KeyValidation] = [:]

@@ -155,6 +155,7 @@ final class Controller {
 	let dictationKeys = DictationKeyMonitor()
 	let dictations = DictationHistory()
 	let routines = RoutinesModel(fetch: PlanUsage.fetch)
+	let phones = PhonesModel()
 	let undo = UndoModel()
 
 	/// Fired on every state or activity change (menu bar icon + menu).
@@ -334,6 +335,10 @@ final class Controller {
 		}
 		routines.model = { [weak self] in self?.config.claudeModel ?? .opus }
 		routines.onAct = { [weak self] id, action, key in self?.brain.act(routine: id, action: action, key: key) }
+		phones.onPair = { [weak self] in self?.brain.pairPhone() }
+		phones.onAllow = { [weak self] isAllowed in self?.brain.allowPhone(isAllowed: isAllowed) }
+		phones.onCancel = { [weak self] in self?.brain.cancelPairing() }
+		phones.onRemove = { [weak self] id in self?.brain.remove(phone: id) }
 		undo.onCheck = { [weak self] id in self?.brain.check(undo: id) }
 		undo.onUndo = { [weak self] id, isReplacing in self?.brain.undo(changes: id, isReplacing: isReplacing) }
 		routines.onPlanUsed = { [weak self] percent in
@@ -683,8 +688,10 @@ final class Controller {
 	func reloadConfig(config newConfig: Config) {
 		let wasSilent = config.isSilentMode
 		let isPlanLimitChanged = config.routinePlanLimit != newConfig.routinePlanLimit
+		let isPhoneChanged = config.phone != newConfig.phone
 		config = newConfig
 		if isPlanLimitChanged { routines.limitChanged() }
+		if isPhoneChanged { brain.tell(phone: newConfig.phone) }
 		hud.model.isSilent = newConfig.isSilentMode
 		if brain.update(config: newConfig) { onBrainState?(.restarting) }
 		if wasSilent != newConfig.isSilentMode { silentModeChanged() }
@@ -1216,6 +1223,7 @@ final class Controller {
 		case .ready:
 			stops.resetSelections(keepingLast: brain.pendingTaskStops)
 			routines.brainIsReady()
+			brain.tell(phone: config.phone)
 			onBrainState?(.ready)
 		case .tool(let name, _, let job?):
 			progress.note(tool: name, id: job)  // said now and then, not shown: tasks stay out of the way
@@ -1269,6 +1277,15 @@ final class Controller {
 			approvals.remove(id: id)
 			Notifications.shared.withdraw(kind: .approval(id: id, job: nil))
 			onStateChange?()
+		case .phoneAnswered(let id, let isApproved):
+			// Whoever answered isn't at the Mac: what comes of it is shown there, not read out.
+			guard let card = approvals.model.cards.first(where: { $0.id == id }) else { return }
+			Log.info(message: "card: \(isApproved ? "yes" : "no") from a phone")
+			stopAsking(about: card)
+			if let job = card.job { quietJobs.insert(job) } else { quietSeqs.insert(requestSeq) }
+		case .phoneTask(let job): quietJobs.insert(job)
+		case .phones(let status): phones.update(status: status)
+		case .phonePairing(let pairing): phones.update(pairing: pairing)
 		case .skills(let skills):
 			Log.info(message: "skills: \(skills.map(\.name).joined(separator: ", "))")
 			onSkills?(skills)
@@ -1364,6 +1381,7 @@ final class Controller {
 			stops = ControlStops()
 			approvals.removeAll()  // the next brain sends the ones still waiting
 			undo.brainStopped()
+			phones.brainStopped()
 			brainTask = .idle
 			stopTaskSpeech(jobs: Set(tasks.map(\.job)))
 			deferred.announcement = nil

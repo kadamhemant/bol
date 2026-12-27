@@ -27,6 +27,8 @@ struct Config: Codable, Equatable {
 	var notifications = NotificationMode.whenMissed
 	/// Routines wait from this much of the Claude plan on, in percent.
 	var routinePlanLimit = 80.0
+	/// Following tasks and answering cards from a paired phone (Settings → Phone).
+	var phone = PhoneSettings()
 	/// What other apps' sound does while Bol listens or speaks.
 	var otherAudio = OtherAudioBehavior.lower
 	/// What `lower` takes other apps down to: a share of their volume.
@@ -54,6 +56,13 @@ struct Config: Codable, Equatable {
 
 	/// Bol starts only once the current Terms are agreed to (see `Constants.termsVersion`).
 	var hasAcceptedCurrentTerms: Bool { acceptedTerms?.version == Constants.termsVersion }
+}
+
+/// Off, and with no address of anyone's built in: until all three are set, Bol connects nowhere for this.
+struct PhoneSettings: Codable, Equatable {
+	var isEnabled = false
+	var relayAddress = ""
+	var pageAddress = ""
 }
 
 struct AcceptedTerms: Codable, Equatable {

@@ -40,6 +40,12 @@ final class BrainBridge {
 		/// Something waits for your yes on a card (sent again whenever the brain starts).
 		case approval(Approval)
 		case approvalDone(id: String)
+		/// A card is being answered on a paired phone; `approvalDone` follows.
+		case phoneAnswered(id: String, isApproved: Bool)
+		/// This task is doing what was typed on a phone. Comes before its `task` event.
+		case phoneTask(job: String)
+		case phones(PhoneStatus)
+		case phonePairing(PhonePairing)
 		/// The skills Bol can use (the user's Claude Code skills, plugins' and projects').
 		case skills([Skill])
 		/// An MCP server's sign-in page was opened in the browser (`url`), or couldn't be (`error`).
@@ -274,6 +280,16 @@ final class BrainBridge {
 		guard process != nil else { return }  // not worth starting one for
 		send(command: .planUsage(percent: percent, limit: limit))
 	}
+	/// What Settings → Phone says. Nothing connects before the brain has heard it.
+	func tell(phone settings: PhoneSettings) {
+		guard process != nil else { return }  // told when it's ready
+		send(command: .phoneAccess(settings))
+	}
+	func pairPhone() { send(command: .pairPhone) }
+	/// The digits on both screens were compared; only ever from your own mouse.
+	func allowPhone(isAllowed: Bool) { send(command: .allowPhone(isAllowed: isAllowed)) }
+	func cancelPairing() { send(command: .cancelPairing) }
+	func remove(phone id: String) { send(command: .removePhone(id: id)) }
 	func stopTasks(jobs: [String]?) {
 		if send(command: .stopTasks(jobs: jobs)) { pendingTaskStops += 1 }
 	}
@@ -318,6 +334,11 @@ final class BrainBridge {
 		case checkUndo(id: String)
 		case undo(id: String, isReplacing: Bool)
 		case planUsage(percent: Double?, limit: Double)
+		case phoneAccess(PhoneSettings)
+		case pairPhone
+		case allowPhone(isAllowed: Bool)
+		case cancelPairing
+		case removePhone(id: String)
 		case stopTasks(jobs: [String]?)
 		case mcpSignIn(name: String)
 		case forgetThread(sessionId: String)
@@ -329,7 +350,8 @@ final class BrainBridge {
 
 		private enum Key: String, CodingKey {
 			case type, text, job, jobs, seq, id, isError, images, sessionId, name, isByHand, isApproved, edits,
-				isAlways, action, key, percent, limit, selection, app, mode, instruction, isReplacing, isHandsFree
+				isAlways, action, key, percent, limit, selection, app, mode, instruction, isReplacing, isHandsFree,
+				isEnabled, relay, page, isAllowed
 		}
 
 		func encode(to encoder: Encoder) throws {
@@ -382,6 +404,21 @@ final class BrainBridge {
 				try container.encode("planUsage", forKey: .type)
 				try container.encode(percent, forKey: .percent)
 				try container.encode(limit, forKey: .limit)
+			case .phoneAccess(let settings):
+				try container.encode("phoneAccess", forKey: .type)
+				try container.encode(settings.isEnabled, forKey: .isEnabled)
+				try container.encode(settings.relayAddress, forKey: .relay)
+				try container.encode(settings.pageAddress, forKey: .page)
+			case .pairPhone:
+				try container.encode("pairPhone", forKey: .type)
+			case .allowPhone(let isAllowed):
+				try container.encode("allowPhone", forKey: .type)
+				try container.encode(isAllowed, forKey: .isAllowed)
+			case .cancelPairing:
+				try container.encode("cancelPairing", forKey: .type)
+			case .removePhone(let id):
+				try container.encode("removePhone", forKey: .type)
+				try container.encode(id, forKey: .id)
 			case .stopTasks(let jobs):
 				try container.encode("stopTasks", forKey: .type)
 				try container.encodeIfPresent(jobs, forKey: .jobs)
@@ -426,7 +463,8 @@ final class BrainBridge {
 		case tasksStopped
 		case mcpStatus(MCPStatusReport)
 		case screen(reason: String, job: String?)
-		case task(job: String, name: String, status: TaskStatus, steps: TaskSteps?, isRoutine: Bool)
+		case task(
+			job: String, name: String, status: TaskStatus, steps: TaskSteps?, isRoutine: Bool, isFromPhone: Bool)
 		case routines([Routine], isPlanPaused: Bool)
 		case routineNotice(id: String?, title: String, text: String)
 		case changes([ChangeSet])
@@ -434,6 +472,9 @@ final class BrainBridge {
 		case undone(UndoOutcome)
 		case approval(Approval)
 		case approvalDone(id: String)
+		case phoneAnswered(id: String, isApproved: Bool)
+		case phones(PhoneStatus)
+		case phonePairing(PhonePairing)
 		case skills([Skill])
 		case mcpSignIn(name: String, url: String?, error: String?)
 		case mcpSignInDone(name: String, status: String)
@@ -444,14 +485,14 @@ final class BrainBridge {
 			case ready, tool, announcement, progress, text, result, idle, control, cancelControl, tasksStopped,
 				mcpStatus, screen,
 				task, routines, routineNotice, changes, undoCheck, undone, approval, approvalDone, skills, mcpSignIn,
-				mcpSignInDone, rewritten, log
+				mcpSignInDone, rewritten, log, phoneAnswered, phones, phonePairing
 		}
 		private enum Key: String, CodingKey {
 			case type, name, summary, text, isError, isInterrupted, isDelegated, delegatedJobs, id, reason, msg, job,
 				seq, notificationSeq,
 				action, servers,
 				problems, status, skills, url, error, steps, stepsDone, routineId, routines, isPlanPaused, title,
-				changes
+				changes, isFromPhone, isApproved
 		}
 
 		init(from decoder: Decoder) throws {
@@ -501,7 +542,8 @@ final class BrainBridge {
 					steps: TaskSteps(
 						titles: try c.decodeIfPresent([String].self, forKey: .steps) ?? [],
 						done: try c.decodeIfPresent(Int.self, forKey: .stepsDone) ?? 0),
-					isRoutine: try c.decodeIfPresent(String.self, forKey: .routineId) != nil)
+					isRoutine: try c.decodeIfPresent(String.self, forKey: .routineId) != nil,
+					isFromPhone: try c.decodeIfPresent(Bool.self, forKey: .isFromPhone) ?? false)
 			case .routines:
 				self = .routines(
 					try c.decode([Routine].self, forKey: .routines),
@@ -515,6 +557,12 @@ final class BrainBridge {
 			case .undone: self = .undone(try UndoOutcome(from: decoder))
 			case .approval: self = .approval(try Approval(from: decoder))
 			case .approvalDone: self = .approvalDone(id: try c.decode(String.self, forKey: .id))
+			case .phoneAnswered:
+				self = .phoneAnswered(
+					id: try c.decode(String.self, forKey: .id), isApproved: try c.decode(Bool.self, forKey: .isApproved)
+				)
+			case .phones: self = .phones(try PhoneStatus(from: decoder))
+			case .phonePairing: self = .phonePairing(try PhonePairing(from: decoder))
 			case .skills: self = .skills(try c.decode([Skill].self, forKey: .skills))
 			case .mcpSignIn:
 				self = .mcpSignIn(
@@ -594,7 +642,8 @@ final class BrainBridge {
 			onEvent?(.tasksStopped)
 		case .cancelControl(let job): onEvent?(.cancelControl(job: job))
 		case .mcpStatus(let report): onEvent?(.mcpStatus(report))
-		case .task(let job, let name, let status, let steps, let isRoutine):
+		case .task(let job, let name, let status, let steps, let isRoutine, let isFromPhone):
+			if isFromPhone { onEvent?(.phoneTask(job: job)) }
 			onEvent?(.task(job: job, name: name, status: status, steps: steps, isRoutine: isRoutine))
 		case .routines(let routines, let isPlanPaused):
 			onEvent?(.routines(routines, isPlanPaused: isPlanPaused))
@@ -605,6 +654,9 @@ final class BrainBridge {
 		case .undone(let outcome): onEvent?(.undone(outcome))
 		case .approval(let card): onEvent?(.approval(card))
 		case .approvalDone(let id): onEvent?(.approvalDone(id: id))
+		case .phoneAnswered(let id, let isApproved): onEvent?(.phoneAnswered(id: id, isApproved: isApproved))
+		case .phones(let status): onEvent?(.phones(status))
+		case .phonePairing(let pairing): onEvent?(.phonePairing(pairing))
 		case .skills(let skills): onEvent?(.skills(skills))
 		case .mcpSignIn(let name, let url, let error): onEvent?(.mcpSignIn(name: name, url: url, error: error))
 		case .mcpSignInDone(let name, let status): onEvent?(.mcpSignInDone(name: name, status: status))
