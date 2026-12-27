@@ -1,6 +1,11 @@
 // JSON-lines protocol between the Swift app and this process.
 //
-// stdin  (from app): {type:"say", text, seq} | {type:"messageTask", job, text, isByHand?}: `isByHand` false when it
+// stdin  (from app): {type:"say", text, seq, selection?, app?}: `selection` is text the user selected in `app` and
+//                      asked this about; it's quoted, and nothing about it counts as their yes
+//                    | {type:"rewrite", id, mode, text, instruction?, app?}: work on a selection ("edit") or polish
+//                      dictation ("polish") in a session that can only answer (see rewriter.ts)
+//                    | {type:"prepareRewrite"}: a rewrite is likely soon | {type:"cancelRewrite", id}
+//                    | {type:"messageTask", job, text, isByHand?}: `isByHand` false when it
 //                      wasn't the user's own key press, so it can't be their yes
 //                    | {type:"stopTasks", jobs?}: stop selected jobs (default all), acknowledged with {type:"tasksStopped"}
 //                    | {type:"interrupt"} | {type:"reset"} | {type:"continue", sessionId}
@@ -34,6 +39,8 @@
 //                      `ready` and whenever something about one changes
 //                    | {type:"routineNotice", id, title, text}: something about routines the user should know; `id` is
 //                      null when it's about several
+//                    | {type:"rewritten", id, kind, text}: `kind` is replace, answer, task (it takes more than the text:
+//                      say it to the conversation) or error
 // Every waiting approval is sent again after `ready`.
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
@@ -50,7 +57,23 @@
 import { z } from 'zod'
 
 export const Command = z.discriminatedUnion('type', [
-	z.object({ type: z.literal('say'), text: z.string(), seq: z.number().optional() }),
+	z.object({
+		type: z.literal('say'),
+		text: z.string(),
+		seq: z.number().optional(),
+		selection: z.string().optional(),
+		app: z.string().optional(),
+	}),
+	z.object({
+		type: z.literal('rewrite'),
+		id: z.string(),
+		mode: z.enum(['edit', 'polish']),
+		text: z.string().min(1),
+		instruction: z.string().optional(),
+		app: z.string().optional(),
+	}),
+	z.object({ type: z.literal('prepareRewrite') }),
+	z.object({ type: z.literal('cancelRewrite'), id: z.string() }),
 	z.object({
 		type: z.literal('messageTask'),
 		job: z.string(),

@@ -8,6 +8,7 @@ import { BOL_PROMPT, CLAUDE_BINARY, DEFAULT_PROMPT_FILE, MEMORY_DIR, THREADS_DIR
 import { resolveControl } from './control'
 import { watchCustomServers } from './mcp-config'
 import { Command, describeBadCommand, emit, log } from './protocol'
+import { Rewriter } from './rewriter'
 import { routinesSaved } from './routine-store'
 import {
 	act,
@@ -45,6 +46,7 @@ await resumeSession()
 await loadApprovals()
 settleRoutines()
 
+const rewriter = new Rewriter({ reply: (reply) => emit({ type: 'rewritten', ...reply }) })
 const rl = createInterface({ input: process.stdin })
 
 rl.on('line', async (line) => {
@@ -57,7 +59,16 @@ rl.on('line', async (line) => {
 	}
 	switch (cmd.type) {
 		case 'say':
-			say({ text: cmd.text, seq: cmd.seq ?? 0 })
+			say({ text: cmd.text, seq: cmd.seq ?? 0, selection: cmd.selection, app: cmd.app })
+			break
+		case 'rewrite':
+			await rewriter.rewrite(cmd)
+			break
+		case 'prepareRewrite':
+			rewriter.prepare()
+			break
+		case 'cancelRewrite':
+			rewriter.cancel({ id: cmd.id })
 			break
 		case 'messageTask':
 			messageTask({ job: cmd.job, text: cmd.text, isByHand: cmd.isByHand ?? true })
@@ -108,6 +119,7 @@ rl.on('line', async (line) => {
 })
 
 async function quit() {
+	rewriter.close()
 	closeSession()
 	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved()]) // the next Bol carries on from these
 	process.exit(0)
