@@ -12,7 +12,7 @@ import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk'
 import { log } from './protocol'
-import { parseShell, type Word } from './shell'
+import { INTERPRETERS, KEYWORDS, parseShell, SHELLS, WRAPPERS, type Word } from './shell'
 import {
 	checkUnattended,
 	standingYes,
@@ -22,33 +22,13 @@ import {
 } from './unattended'
 
 /** Why a call needs the user's yes. The unattended ones only come up in a routine's run. */
-export type Concern = 'delete' | 'discard' | 'send' | Exclude<UnattendedConcern, 'never'>
+export type Concern = 'delete' | 'discard' | 'send' | 'undo' | Exclude<UnattendedConcern, 'never'>
 
 // MARK: Shell commands
 
 const DELETERS = new Set(['rm', 'rmdir', 'unlink', 'shred', 'srm', 'grm', 'gshred'])
 const MAILERS = new Set(['mail', 'mailx', 'sendmail', 'msmtp', 'mutt', 'neomutt', 'swaks'])
-const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
-const INTERPRETERS = /^(python[\d.]*|node|bun|deno|ruby|perl|php|osascript|swift)$/
 const PACKAGE_MANAGERS = new Set(['npm', 'pnpm', 'yarn', 'bun', 'cargo', 'gem', 'twine'])
-const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
-/** Commands that run another one, with the options of theirs that take a value. */
-const WRAPPERS: Record<string, string[]> = {
-	sudo: ['-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U'],
-	doas: ['-u', '-C'],
-	env: ['-u', '-S', '-P'],
-	command: [],
-	builtin: [],
-	exec: ['-a'],
-	nohup: [],
-	nice: ['-n'],
-	caffeinate: ['-t', '-w'],
-	timeout: ['-s', '-k'],
-	gtimeout: ['-s', '-k'],
-	stdbuf: ['-i', '-o', '-e'],
-	xargs: ['-I', '-n', '-P', '-L', '-s', '-d', '-E', '-J', '-R', '-S'],
-}
-
 const CODE_DELETES =
 	/\bshutil\.rmtree\b|\bos\.(?:remove|unlink|rmdir|removedirs)\b|\.(?:unlink|rmdir|rmtree)\(|\b(?:unlink|rm|rmdir)Sync\b|\bfs(?:\.promises)?\.(?:rm|unlink|rmdir)\b|\bFileUtils\.(?:rm|remove)|\b(?:File|Dir)\.(?:delete|unlink|rmdir)\b|\bremoveItem\b|\bunlink[ (]/
 const SCRIPT_DELETES =
@@ -384,6 +364,7 @@ export function isYes({ text }: { text: string }): boolean {
 /** What a question has to be about for its yes to cover a call that wasn't tried before asking. */
 const ASKS_ABOUT: Partial<Record<Concern, RegExp>> = {
 	delete: /\b(?:delet|eras|remov|empty|wip|permanent|for good|get rid)/i,
+	undo: /\b(?:undo|undid|revert|restor|replac|overwrit|put\b.*\bback|bring\b.*\bback)/i,
 	discard: /\b(?:discard|throw|los[ei]|undo|revert|reset|drop|delet|overwrit)/i,
 	send: /\b(?:send|repl|post|publish|comment|e-?mail|messag|text|forward|invit|shar|submit|buy|purchas|order|book|pay|transfer|refund|subscri|open (?:the|a|this) (?:pull request|issue)|creat)/i,
 }
@@ -433,6 +414,15 @@ export const CARD_MS = 24 * 60 * 60_000
 /** "No", said to a question: the cards about it are answered too. Anything unclear leaves them waiting. */
 const SAYS_NO = /^(?:no|nope|nah|don't|dont|do not|cancel|never mind|nevermind|forget it|stop)\b/i
 
+/** Asks for an undo, in English; in other words it takes a yes first. A dropped file's name says nothing. */
+export function asksToUndo({ text }: { text: string }): boolean {
+	const words = text.replace(/^\[Attached file: .*\]$/gm, '')
+	if (/\b(?:don['’]?t|do not|never|without)\b[^.!?]*\b(?:undo|revert|restor)/i.test(words)) return false
+	return /\b(?:undo|undid|redo|revert|restore|roll(?:ed)? ?back|(?:put|change|bring|get|move|take|switch)\b[^.!?]*\bback|the way (?:it|they|things) w)/i.test(
+		words,
+	)
+}
+
 /**
  * Which held-back calls the user has been asked about, and said yes to, out loud or on a card. An owner is a
  * task's id, or null for the thread.
@@ -445,6 +435,8 @@ export class Approvals {
 	private open = new Map<string | null, { question: string; until: number }>()
 	/** The last question the user heard that a yes could let something through for. */
 	private asked: { owner: string | null; question: string; at: number } | null = null
+	/** Until when the user's last words let something be undone, once. */
+	private undoUntil = 0
 	private cards = new Map<string, Waiting>()
 	private onWaiting: (card: Waiting) => void
 	private onSettled: (args: { id: string }) => void
@@ -582,6 +574,7 @@ export class Approvals {
 
 	/** The user's own words: spoken (`owner` undefined, answering the last question) or typed to a task. */
 	heard({ text, owner }: { text: string; owner?: string }) {
+		if (owner === undefined) this.undoUntil = asksToUndo({ text }) ? Date.now() + ANSWER_MS : 0
 		const asked = this.asked
 		if (owner === undefined || asked?.owner === owner) this.asked = null
 		if (asked == null || (owner !== undefined && asked.owner !== owner)) return
@@ -627,6 +620,16 @@ export class Approvals {
 		return { input: yes.input }
 	}
 
+	/** Whether the user just asked for an undo themselves, in the conversation. */
+	isUndoAsked({ owner }: { owner: string | null }): boolean {
+		return owner == null && Date.now() < this.undoUntil
+	}
+
+	/** One ask is good for one undo. */
+	undone() {
+		this.undoUntil = 0
+	}
+
 	private takeOpen({ owner, concern }: { owner: string | null; concern: Concern }) {
 		const open = this.open.get(owner)
 		if (open == null || ASKS_ABOUT[concern]?.test(open.question) !== true) return null
@@ -662,6 +665,7 @@ const INSTEAD: Record<Concern, string> = {
 	send: 'This sends, posts or pays for something, which needs the user’s yes even if they asked for it. Ask them',
 	change: 'This changes something others or later work rely on, or replaces one of the user’s files, and nobody is watching this run. If it can be done without (a new file under another name), do that. Otherwise ask them',
 	run: 'Nobody is watching this run, and this command could do more than read or file documents. Use the plain ones: ls, cat, grep, find, mkdir, `mv -n` and `cp -n`, trash. If it truly takes this one, ask them',
+	undo: 'This puts files back the way they were, which takes the user’s own words, and a yes of its own for each file that changed since. Say what would go back, and which of their newer versions it would replace. Ask them',
 	fetch: 'Nobody is watching this run, and its instructions don’t name this website, so opening it could give away what you’ve read. Do without it, or use WebSearch. If it truly takes this page, ask them',
 }
 
@@ -670,8 +674,8 @@ const NEVER =
 	'Not possible in a routine: nobody is watching, so this run can’t click, type or operate apps and web pages, use the clipboard, or change what Bol remembers. ' +
 	'Do it with files, web search or a connected service’s own tools, or leave it and say so in your final message. Never look for another way around this.'
 
-/** Bol's own records of what may run by itself, and what waits for a yes. Nothing Claude runs may write them. */
-const CONTROL_FILES = /\b(?:routines|routine-permissions|approvals)\.json\b/
+/** Bol's own records: what may run by itself, what waits for a yes, and the copies an undo needs. Nothing Claude runs may write them. */
+const CONTROL_FILES = /\b(?:routines|routine-permissions|approvals)\.json\b|(?:\.bol|\.\.)\/+undo\b/
 
 function touchesControlFiles({ name, input, cwd }: { name: string; input: unknown; cwd: string }): boolean {
 	const { command, file_path } = (input ?? {}) as { command?: unknown; file_path?: unknown }
@@ -679,6 +683,8 @@ function touchesControlFiles({ name, input, cwd }: { name: string; input: unknow
 	if (typeof command === 'string') return CONTROL_FILES.test(command) && isNear(command)
 	return name !== 'Read' && typeof file_path === 'string' && CONTROL_FILES.test(file_path) && isNear(file_path)
 }
+
+const hasFiles = (list: unknown) => list != null && !(Array.isArray(list) && list.length === 0)
 
 const deny = ({ reason }: { reason: string }) => ({
 	hookSpecificOutput: {
@@ -688,14 +694,27 @@ const deny = ({ reason }: { reason: string }) => ({
 	},
 })
 
+/** What copies files before a call changes them (see changes.ts). */
+export type Recorder = {
+	/** Whether the call is about those copies themselves. */
+	isAboutRecords: (call: { tool: string; input: unknown; cwd: string }) => boolean
+	/** The call is about to run. `isForGood`: the user said yes to deleting something for good. */
+	starts: (call: { id: string; tool: string; input: unknown; cwd: string; isForGood: boolean }) => Promise<void>
+}
+
+/** The one tool that puts files back (see undo-service.ts). */
+export const UNDO_TOOL = 'mcp__bol__undo_changes'
+
 /** Runs before every tool call of a conversation, its subagents' included. */
 export function makeGuard({
 	owner,
 	approvals,
+	recorder = null,
 	run = null,
 }: {
 	owner: string | null
 	approvals: Approvals
+	recorder?: Recorder | null
 	/** Set for a routine's run. */
 	run?: UnattendedRun | null
 }): HookCallbackMatcher {
@@ -705,15 +724,22 @@ export function makeGuard({
 				if (event.hook_event_name !== 'PreToolUse') return {}
 				const { tool_name: name, tool_input: input, cwd } = event
 				const fields = (input ?? {}) as Record<string, unknown>
-				if (touchesControlFiles({ name, input, cwd })) {
+				const starts = (input: unknown, isForGood = false) =>
+					recorder?.starts({ id: event.tool_use_id, tool: name, input, cwd, isForGood })
+				if (
+					touchesControlFiles({ name, input, cwd }) ||
+					(name !== 'Read' && recorder?.isAboutRecords({ tool: name, input, cwd }) === true)
+				) {
 					log({ msg: `guard: refused access to Bol's own records (${name})` })
 					return deny({
-						reason: 'Those are Bol’s own records, which only Bol writes. Use its routine tools.',
+						reason: 'Those are Bol’s own records, which only Bol writes. Use its routine and undo tools.',
 					})
 				}
 				let concern: Concern | 'never' | null
 				try {
 					concern = check({ name, input, cwd })
+					if (name === UNDO_TOOL && (hasFiles(fields.replace) || !approvals.isUndoAsked({ owner })))
+						concern = 'undo'
 					if (run != null) {
 						run.addresses.wrote({ name, input })
 						concern ??= checkUnattended({ name, input: fields, cwd, run })
@@ -722,7 +748,10 @@ export function makeGuard({
 					log({ msg: `guard failed on ${name}: ${(e as Error).name}` })
 					concern = 'delete' // unreadable: ask rather than assume
 				}
-				if (concern == null) return {}
+				if (concern == null) {
+					await starts(input)
+					return {}
+				}
 				if (concern === 'never') {
 					log({ msg: `guard: not in a routine (${name})` })
 					return deny({ reason: NEVER })
@@ -730,12 +759,14 @@ export function makeGuard({
 				const standing = run == null ? null : standingYes({ name, input: fields, concern, cwd })
 				if (standing != null && run?.isAllowed({ key: standing.key }) === true) {
 					log({ msg: `guard: ${concern} always allowed in this routine` })
+					await starts(input)
 					return {}
 				}
 				const call = callKey({ name, input })
 				const yes = approvals.take({ owner, call, concern })
 				if (yes != null) {
 					log({ msg: `guard: ${concern} approved by the user${yes.input == null ? '' : ', with changes'}` })
+					await starts(yes.input ?? input, concern === 'delete')
 					if (yes.input == null) return {}
 					return {
 						hookSpecificOutput: {

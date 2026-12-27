@@ -127,7 +127,7 @@ export type ThreadHandlers = {
 	signIn: (args: { server: string }) => Promise<string>
 }
 
-const asText = (text: string) => ({ content: [{ type: 'text' as const, text }] })
+export const asText = (text: string) => ({ content: [{ type: 'text' as const, text }] })
 
 /** First in both tools, so it's written, and said, before the long part (see `announceEarly` in session.ts). */
 const announcement = z
@@ -280,7 +280,7 @@ export function taskPrompt({ name, isRoutine }: { name: string; isRoutine: boole
 		: ` On work that takes more than a minute or so, call report_progress when you reach a real milestone (something found, a stage finished, a snag that slows you down), so the user knows what's going on: not for every step, and not to say you're starting or done.`
 	return `
 # You are a task
-You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on.${progress} When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later.
+You are Bol's task "${name}", working on your own in the background on the request that follows. The user isn't watching: make sensible choices rather than asking, and only ask if you truly can't go on.${progress} When you're done, your final message is read aloud to the user and shown in Bol's voice bar: one or two short spoken sentences with the outcome and anything the user must do next. No headings, bullet lists, bold labels or step-by-step recaps of what you changed; plain sentences only. If you need the user's yes before a step (sending, buying, posting, deleting for good), end with that one question as your final message: their answer comes back to you as a message. Follow-up messages with changes may arrive later. You can't undo your own file changes: if the user asks, tell them it's Undo Changes on this task in the Bol window, or saying "undo that" to Bol. Don't rebuild old versions by hand.
 
 The user can look at how far along you are. If the work has three or more distinct stages (research, a document, a change to a project, anything likely to pass half a minute), call update_steps with your plan alongside your first tool call, then again alongside the next tool call each time a stage is finished, not all at the end. For a single quick action, don't.
 `

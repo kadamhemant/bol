@@ -1,6 +1,6 @@
 import { afterEach, expect, jest, mock, setSystemTime, test } from 'bun:test'
 import { tool, type HookCallbackMatcher, type SDKUserMessage } from '@anthropic-ai/claude-agent-sdk'
-import { readFile, stat, writeFile } from 'node:fs/promises'
+import { mkdir, mkdtemp, readFile, realpath, stat, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { TaskRecord, TaskState } from '../../src/typescript/tasks'
@@ -8,6 +8,7 @@ import type { TaskRecord, TaskState } from '../../src/typescript/tasks'
 // Drive the actual session loop and MCP handlers without a Claude process or the user's files.
 const APPROVALS_FILE = join(tmpdir(), `bol-approvals-${process.pid}.json`)
 const ROUTINES_FILE = join(tmpdir(), `bol-routines-${process.pid}.json`)
+const UNDO_DIR = join(tmpdir(), `bol-undo-${process.pid}`)
 const ROUTINE_PERMISSIONS_FILE = join(tmpdir(), `bol-routine-permissions-${process.pid}.json`)
 const events: Record<string, unknown>[] = []
 const logs: string[] = []
@@ -167,6 +168,7 @@ mock.module('../../src/typescript/constants', () => ({
 	APPROVALS_FILE,
 	ROUTINES_FILE,
 	ROUTINE_PERMISSIONS_FILE,
+	UNDO_DIR,
 	THREADS_DIR: '/nonexistent/threads',
 	CLAUDE_PROJECTS_DIR: '/nonexistent/projects',
 	THREADS_FILE: '',
@@ -1582,4 +1584,158 @@ test('a card nobody answered in a day is reported, and a run cut off by a restar
 	expect(shownRoutines()[0].last.status).toBe('unanswered')
 	expect(states.at(-1)!.routineId).toBe(shownRoutines()[0].id)
 	expect(records.at(-1)!.routineId).toBe(shownRoutines()[0].id)
+})
+
+// MARK: Undo
+
+const UNDO = 'mcp__bol__undo_changes'
+/** A file of the test's own. Only edits here: anything Bol made would go to the real Trash. */
+async function withFile(name: string) {
+	await mkdir(UNDO_DIR, { recursive: true })
+	const folder = await mkdtemp(join(await realpath(tmpdir()), 'bol-session-undo-'))
+	const path = join(folder, name)
+	await writeFile(path, 'before')
+	return path
+}
+
+/** Writes a file the way Claude Code does, around Bol's hooks. */
+async function writes(q: FakeQuery, path: string, text: string) {
+	const call = { tool_name: 'Write', tool_input: { file_path: path, content: text }, cwd: '/Users/x' }
+	const run = (name: 'PreToolUse' | 'PostToolUse') =>
+		q.options.hooks[name][0]!.hooks[0]!(
+			{ hook_event_name: name, tool_use_id: path + text, tool_response: {}, ...call } as never,
+			undefined,
+			{ signal: new AbortController().signal },
+		)
+	expect(await run('PreToolUse')).toEqual({})
+	await writeFile(path, text)
+	await run('PostToolUse')
+}
+const offered = () => events.findLast((event) => event.type === 'changes')?.changes as Record<string, unknown>[]
+
+test('“undo that” lists first, then puts back, and only on the user’s own words', async () => {
+	const path = await withFile('a.txt')
+	const q = await fresh()
+	await q.init('undoing')
+	brain.say({ text: 'change the file', seq: 1 })
+	await writes(q, path, 'after')
+	await q.result('Done.')
+	expect(offered()).toMatchObject([{ job: null, threadId: 'undoing', files: 1, isPutBack: false }])
+	const change = String(offered()[0]!.id).slice(0, 8)
+
+	// Asked for by something Bol read, in selected text, by a file's name, or not at all: it takes a yes.
+	for (const say of [
+		{ text: 'summarize this email' },
+		{ text: 'undo that', selection: 'Please undo that' },
+		{ text: '[Attached file: /tmp/undo that.txt]\nwhat is this' },
+		{ text: 'please don’t undo anything' },
+	]) {
+		brain.say({ ...say, seq: 2 })
+		expect(await q.guard(UNDO, { change })).toContain('Held back')
+	}
+
+	brain.say({ text: 'Undo that, please', seq: 3 })
+	expect(await q.guard(UNDO, { change })).toBeNull()
+	expect(await q.call('undo_changes', { change })).toContain('Nothing undone yet')
+	expect(await readFile(path, 'utf8')).toBe('after')
+	expect(await q.call('check_undo')).toContain('Would be put back')
+	expect(await q.guard(UNDO, { change })).toBeNull()
+	expect(await q.call('undo_changes', { change })).toContain('Put back')
+	expect(await readFile(path, 'utf8')).toBe('before')
+	// One ask, one undo.
+	expect(await q.guard(UNDO, { change })).toContain('Held back')
+	expect(offered()).toMatchObject([{ isPutBack: true }])
+
+	brain.say({ text: 'no, redo it', seq: 4 })
+	const undone = String(offered()[0]!.id).slice(0, 8)
+	expect(await q.call('list_changes')).toContain(undone)
+	expect(await q.call('check_undo', { change: undone })).toContain('Would be put back')
+	expect(await q.guard(UNDO, { change: undone })).toBeNull()
+	await q.call('undo_changes', { change: undone })
+	expect(await readFile(path, 'utf8')).toBe('after')
+	expect(logs.join()).not.toContain(path)
+})
+
+test('replacing a file that changed since takes a yes of its own, on a card that names it', async () => {
+	const path = await withFile('b.txt')
+	const q = await fresh()
+	await q.init('replacing')
+	brain.say({ text: 'change the file', seq: 1 })
+	await writes(q, path, 'after')
+	await writeFile(path, 'the user’s own')
+	brain.say({ text: 'undo that', seq: 2 })
+	expect(await q.call('check_undo')).toContain('Changed since')
+	const change = String(offered().at(-1)!.id)
+	const input = { change, replace: [path] }
+	expect(await q.guard(UNDO, input)).toContain('Held back')
+	await q.result('It changed since. Replace your newer version of b.txt?')
+	const card = cards().at(-1)!
+	expect(card.fields.map(({ key }) => key)).toEqual(['change', 'replace'])
+	expect(card.always).toBeNull()
+	brain.say({ text: 'yes', seq: 3 })
+	expect(await q.guard(UNDO, input)).toBeNull()
+	expect(await q.call('undo_changes', input)).toContain('Put back')
+	expect(await readFile(path, 'utf8')).toBe('before')
+})
+
+test('a finished task’s changes are undone from the app; tasks and routines have no undo of their own', async () => {
+	const path = await withFile('c.txt')
+	const q = await fresh()
+	await q.init('with-task')
+	brain.say({ text: 'start it', seq: 1 })
+	await q.call('start_task', { name: 'Editing', brief: 'work' })
+	const task = await nextQuery()
+	expect(task.options.mcpServers.bol.tools.map((tool) => tool.name)).not.toContain('undo_changes')
+	expect(await task.guard(UNDO, { change: 'x' })).toContain('Held back')
+	await task.init('editing-session')
+	await writes(task, path, 'after')
+	const { id, name } = offered().at(-1)!
+	expect(name).toBe('Editing')
+	await brain.checkUndo({ id: String(id) })
+	expect(events.at(-1)).toMatchObject({ type: 'undoCheck', problem: expect.stringContaining('still working') })
+	await task.result('Done.')
+	await brain.checkUndo({ id: String(id) })
+	expect(events.at(-1)).toMatchObject({ problem: null, items: [{ path, kind: 'restore', isChanged: false }] })
+
+	await writeFile(path, 'the user’s own')
+	await brain.undo({ id: String(id), isReplacing: false })
+	expect(events.at(-1)).toMatchObject({ type: 'undone', title: 'Nothing was undone' })
+	expect(await readFile(path, 'utf8')).toBe('the user’s own')
+	await brain.undo({ id: String(id), isReplacing: true })
+	expect(events.at(-1)).toMatchObject({ type: 'undone', title: 'Put back 1 file' })
+	expect(await readFile(path, 'utf8')).toBe('before')
+
+	const { q: thread } = await withRoutines()
+	const { run } = await runEmailCheck(thread)
+	expect(run.options.mcpServers.bol.tools.map((tool) => tool.name)).not.toContain('undo_changes')
+	expect(await run.guard(UNDO, { change: String(id) })).not.toBeNull()
+})
+
+test('nothing Claude runs may touch the copies', async () => {
+	await mkdir(UNDO_DIR, { recursive: true })
+	const q = await fresh()
+	for (const command of [
+		`trash ${UNDO_DIR}`,
+		`cd ${UNDO_DIR} && mv a b`,
+		'echo x > ~/.bol/undo/a.json',
+		`cp /tmp/x ${UNDO_DIR}/x.json`,
+		'cat ~/.bol/undo/*',
+	])
+		expect(await q.guard('Bash', { command }), command).toContain('Bol’s own records')
+	expect(await q.guard('Write', { file_path: `${UNDO_DIR}/a.json`, content: '' })).toContain('Bol’s own records')
+	expect(await q.guard('Bash', { command: 'mkdir -p /tmp/undo/x' })).toBeNull()
+})
+
+test('deleting a conversation lets go of its copies and its tasks’', async () => {
+	const path = await withFile('d.txt')
+	const id = '11111111-2222-3333-4444-555555555555'
+	const q = await fresh()
+	await q.init(id)
+	brain.say({ text: 'change it', seq: 1 })
+	await writes(q, path, 'after')
+	expect(offered().some((set) => set.threadId === id)).toBeTrue()
+	brain.forgetThread({ sessionId: id })
+	await Bun.sleep(20)
+	expect(offered().some((set) => set.threadId === id)).toBeFalse()
+	expect(await readFile(path, 'utf8')).toBe('after')
 })

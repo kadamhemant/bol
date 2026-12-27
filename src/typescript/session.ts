@@ -26,11 +26,13 @@ import {
 	SCREEN_MODE,
 	SESSION_FILE,
 	THREADS_FILE,
+	UNDO_DIR,
 	WORKSPACE_DIR,
 } from './constants'
 import { makeCodexTool, THREAD_CODEX_PROMPT } from './codex'
 import { applyEdits, cardOf, loadCards, saveCards } from './approval-card'
-import { Approvals, makeGuard, type Waiting } from './guard'
+import { ChangeLog } from './changes'
+import { Approvals, isYes, makeGuard, type Waiting } from './guard'
 import { answerElicitation, signIn } from './mcp-sign-in'
 import {
 	loadTaskRecords,
@@ -56,6 +58,7 @@ import { jsonQuoted, requestAbout } from './quote'
 import type { Routine } from './routines'
 import { isNothing, routinePrompt, RoutineService, THREAD_ROUTINE_PROMPT } from './routine-service'
 import { makeBolTools } from './screen'
+import { THREAD_UNDO_PROMPT, UndoService } from './undo-service'
 import { KnownAddresses, type UnattendedRun } from './unattended'
 
 class InputQueue implements AsyncIterable<SDKUserMessage> {
@@ -152,6 +155,21 @@ const approvals = new Approvals({
 		routines?.routines.cardExpired({ job: waiting.owner, title: cardOf({ waiting }).title })
 	},
 })
+
+/** What Bol changed on this Mac, and the way back. */
+const undos = new UndoService({
+	changes: new ChangeLog({ dir: UNDO_DIR }),
+	isWorking: ({ job }) => job != null && tasks.get(job)?.conversation != null,
+	onUndone: () => approvals.undone(),
+})
+const { changes } = undos
+
+export const loadChanges = () => changes.load()
+export const pruneChanges = () => changes.prune()
+export const changesSaved = () => changes.saved()
+export const sendChanges = () => undos.send()
+export const checkUndo = ({ id }: { id: string }) => undos.check({ id })
+export const undo = ({ id, isReplacing }: { id: string; isReplacing: boolean }) => undos.undo({ id, isReplacing })
 
 /** What Bol does by itself; null until loaded. */
 let routines: RoutineService | null = null
@@ -289,6 +307,7 @@ class Conversation {
 					? [
 							...makeThreadTools({ handlers: threadHandlers, signal }),
 							...(routines?.makeTools({ signal }) ?? []),
+							...undos.makeTools({ signal, threadId: () => activeThread.id }),
 						]
 					: [
 							...(this.unattended != null
@@ -373,6 +392,7 @@ class Conversation {
 		if (this.heldTimer != null) clearTimeout(this.heldTimer)
 		this.cancelIdleCompact()
 		this.closeQuery()
+		void changes.settle({ owner: this.job })
 	}
 
 	private async start({ origin }: { origin: Origin }) {
@@ -386,7 +406,10 @@ class Conversation {
 			prompt +
 			SAFETY_PROMPT +
 			(this.taskName == null
-				? THREAD_TASK_PROMPT + THREAD_ROUTINE_PROMPT + (IS_CODEX_ENABLED ? THREAD_CODEX_PROMPT : '')
+				? THREAD_TASK_PROMPT +
+					THREAD_ROUTINE_PROMPT +
+					THREAD_UNDO_PROMPT +
+					(IS_CODEX_ENABLED ? THREAD_CODEX_PROMPT : '')
 				: taskPrompt({ name: this.taskName, isRoutine: this.unattended != null }) +
 					(this.unattended == null ? '' : routinePrompt({ isQuiet: this.isQuiet })))
 		if (this.isClosed) return
@@ -444,9 +467,30 @@ class Conversation {
 
 	private hooks(): Partial<Record<'PreToolUse' | 'PostToolUse' | 'PostToolUseFailure', HookCallbackMatcher[]>> {
 		const run = this.unattended
-		const guard = makeGuard({ owner: this.job, approvals, run })
 		const { job } = this
-		if (run == null || job == null) return { PreToolUse: [guard] }
+		const threadId = () => (job == null ? activeThread.id : (tasks.get(job)?.thread.id ?? null))
+		const guard = makeGuard({
+			owner: job,
+			approvals,
+			run,
+			recorder: {
+				isAboutRecords: (call) => changes.isAboutRecords(call),
+				starts: ({ id, ...call }) =>
+					changes.before({ owner: job, name: this.taskName, threadId: threadId(), call: id, ...call }),
+			},
+		})
+		const recorded: HookCallbackMatcher = {
+			hooks: [
+				async (event) => {
+					if (event.hook_event_name === 'PostToolUse')
+						await changes.after({ call: event.tool_use_id, response: event.tool_response })
+					if (event.hook_event_name === 'PostToolUseFailure') await changes.after({ call: event.tool_use_id })
+					return {}
+				},
+			],
+		}
+		if (run == null || job == null)
+			return { PreToolUse: [guard], PostToolUse: [recorded], PostToolUseFailure: [recorded] }
 		const watch = () => routines?.routines
 		// Which files its own calls add to a folder it watches, so they don't start it again.
 		const makesFiles = (name: string) => /^(?:Bash|Write|Edit|MultiEdit|NotebookEdit|mcp__.*)$/.test(name)
@@ -467,6 +511,7 @@ class Conversation {
 				},
 			],
 			PostToolUse: [
+				recorded,
 				{
 					hooks: [
 						async (event) => {
@@ -479,6 +524,7 @@ class Conversation {
 				},
 			],
 			PostToolUseFailure: [
+				recorded,
 				{
 					hooks: [
 						async (event) => {
@@ -961,6 +1007,7 @@ class Conversation {
 		const seq = answered.at(-1)?.seq ?? this.seq
 		this.lastResult = { isError, seq, possiblyFolded }
 		this.announced.clear()
+		void changes.settle({ owner: this.job, isLateToo: this.liveTaskCount === 0 })
 		if (isError) approvals.abandon({ owner: this.job })
 		else approvals.said({ owner: this.job, text, isUnattended: this.unattended != null })
 		const isDelegated = this.delegatedJobs.size > 0
@@ -1226,6 +1273,7 @@ function bindThread({ id }: { id: string }) {
 		const previous = activeThread
 		activeThread = threadFor({ id })
 		activeThread.notes.push(...previous.notes)
+		changes.rebind({ from: previous.id, to: id })
 		for (const task of tasks.values()) {
 			if (task.thread !== previous) continue
 			task.thread = activeThread
@@ -1539,6 +1587,8 @@ function answerText({
  */
 export function forgetThread({ sessionId }: { sessionId: string }) {
 	threads.delete(sessionId)
+	const jobs = [...tasks.values()].filter((task) => task.thread.id === sessionId).map(({ id }) => id)
+	void changes.forget({ threadId: sessionId, jobs }).then(sendChanges)
 	for (const task of tasks.values()) {
 		if (task.thread.id !== sessionId) continue
 		stopTask({ job: task.id })
@@ -1691,6 +1741,8 @@ export function say({ text, seq, selection, app }: { text: string; seq: number; 
 	// Only the user's own words can be a yes. What they say about a selection is about that text, so it answers no
 	// question either: one still open is closed, and its card keeps waiting.
 	approvals.heard({ text: selection == null ? text : '' })
+	// A yes carries on with what was asked; anything else is a new request, undone by itself.
+	if (selection != null || !isYes({ text })) changes.begin({ owner: null })
 	foreground!.say({
 		text: selection == null ? text : requestAbout({ text, selection, app }),
 		context: activeThread.notes.splice(0),

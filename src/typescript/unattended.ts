@@ -8,7 +8,7 @@ import { createHash } from 'node:crypto'
 import { existsSync, readFileSync, realpathSync, statSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve, sep } from 'node:path'
-import { parseShell, type ShellCommand, type Word } from './shell'
+import { KEYWORDS, parseShell, type ShellCommand, type Word } from './shell'
 
 /**
  * `change`: changes a connected service or a file others rely on. `run`: a command that could do anything.
@@ -78,7 +78,7 @@ export function isOpenPlace({ path, cwd }: { path: string; cwd: string }): boole
 // MARK: Commands
 
 /** Commands that only read, print, or work out something, whatever their arguments. */
-const HARMLESS = new Set(
+export const HARMLESS = new Set(
 	(
 		'ls cat head tail wc file stat du df date cal echo pwd basename dirname realpath readlink test [ [[ true false ' +
 		'uniq cut tr paste comm diff cmp column nl fold rev seq sleep which whoami uname sw_vers uptime grep egrep fgrep ' +
@@ -87,8 +87,17 @@ const HARMLESS = new Set(
 )
 /** Commands that put, change or move the files named in their arguments. */
 const FILERS = new Set(['mv', 'cp', 'mkdir', 'touch', 'tee', 'trash', 'sort'])
-const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
-const GIT_READS = new Set(['status', 'log', 'diff', 'show', 'blame', 'shortlog', 'describe', 'rev-parse', 'ls-files'])
+export const GIT_READS = new Set([
+	'status',
+	'log',
+	'diff',
+	'show',
+	'blame',
+	'shortlog',
+	'describe',
+	'rev-parse',
+	'ls-files',
+])
 /** Variables that change which program runs, or what one does. */
 const POWERFUL =
 	/^(?:PATH|IFS|ENV|HOME|TMPDIR|SHELL|PS4|CDPATH|FPATH|ZDOTDIR|EDITOR|VISUAL|BASH_|PROMPT_|LD_|DYLD_|GIT_|JQ_|LESS|.*PAGER|.*OPT(?:ION)?S)/

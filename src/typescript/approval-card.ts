@@ -29,6 +29,7 @@ const REASONS: Record<Concern, string> = {
 	send: 'Sends, posts or pays for something',
 	delete: 'Deletes something permanently',
 	discard: 'Throws away work that isn’t saved elsewhere',
+	undo: 'Puts files back, replacing what’s there now',
 	change: 'A routine wants to change this',
 	run: 'A routine wants to run a command that could do anything',
 	fetch: 'A routine wants to open a page you didn’t name',
@@ -142,7 +143,7 @@ const SavedSchema = z.object({
 		.object({
 			name: z.string(),
 			input: z.record(z.string(), z.unknown()),
-			concern: z.enum(['delete', 'discard', 'send', 'change', 'run', 'fetch']),
+			concern: z.enum(['delete', 'discard', 'send', 'undo', 'change', 'run', 'fetch']),
 			/** Only that it's offered: what it covers is worked out again from the input the card shows. */
 			hasStanding: z.boolean().default(false),
 		})

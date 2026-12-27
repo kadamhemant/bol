@@ -13,17 +13,21 @@ import { routinesSaved } from './routine-store'
 import {
 	act,
 	answerApproval,
+	changesSaved,
+	checkUndo,
 	closeSession,
 	continueSession,
 	forgetThread,
 	expireApprovals,
 	interruptSession,
 	loadApprovals,
+	loadChanges,
 	loadRoutines,
 	settleRoutines,
 	loadTasks,
 	messageTask,
 	planUsed,
+	pruneChanges,
 	reloadCustomServers,
 	requestMcpStatus,
 	resetSession,
@@ -31,8 +35,10 @@ import {
 	resumeTasks,
 	say,
 	sendApprovals,
+	sendChanges,
 	signInToServer,
 	stopTasks,
+	undo,
 } from './session'
 import { taskStatesSaved } from './tasks'
 import { exhaustiveGuard } from './utils'
@@ -40,6 +46,7 @@ import { exhaustiveGuard } from './utils'
 await Promise.all([MEMORY_DIR, THREADS_DIR, WORKSPACE_DIR].map((dir) => mkdir(dir, { recursive: true })))
 await writeFile(DEFAULT_PROMPT_FILE, BOL_PROMPT.trim() + '\n').catch(() => {})
 
+await loadChanges().catch((e) => log({ msg: `undo: ${(e as Error).name}` }))
 await loadTasks()
 const routines = await loadRoutines()
 await resumeSession()
@@ -107,6 +114,12 @@ rl.on('line', async (line) => {
 		case 'routine':
 			await act({ id: cmd.id, action: cmd.action, key: cmd.key })
 			break
+		case 'checkUndo':
+			await checkUndo({ id: cmd.id })
+			break
+		case 'undo':
+			await undo({ id: cmd.id, isReplacing: cmd.isReplacing })
+			break
 		case 'planUsage':
 			planUsed({ percent: cmd.percent, limit: cmd.limit })
 			break
@@ -121,7 +134,7 @@ rl.on('line', async (line) => {
 async function quit() {
 	rewriter.close()
 	closeSession()
-	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved()]) // the next Bol carries on from these
+	await Promise.all([taskStatesSaved(), cardsSaved(), routinesSaved(), changesSaved()]) // the next Bol carries on from these
 	process.exit(0)
 }
 rl.on('close', quit)
@@ -131,7 +144,9 @@ log({ msg: `claude code: ${CLAUDE_BINARY}` })
 watchCustomServers({ onChange: () => void reloadCustomServers() })
 emit({ type: 'ready' })
 sendApprovals()
+sendChanges()
 setInterval(expireApprovals, 10 * 60_000)
+setInterval(() => void pruneChanges(), 60 * 60_000)
 resumeTasks()
 routines.send()
 // Often enough to start on time; after a sleep, the first look works out what became due meanwhile. The app has a

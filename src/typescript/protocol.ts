@@ -16,6 +16,9 @@
 //                      `isAlways` is "Always allow in this routine", only ever from the user's own key or mouse
 //                    | {type:"routine", id, action, key?}: run, pause, resume or delete one, or `disallow` what `key`
 //                      stands for
+//                    | {type:"checkUndo", id}: what undoing those changes would do, answered with `undoCheck`
+//                    | {type:"undo", id, isReplacing}: do it, and with `isReplacing` also where a file changed since;
+//                      only ever from the user's own key or mouse. Answered with `undone`
 //                    | {type:"planUsage", percent, limit}: how much of the Claude plan is used (null if that isn't
 //                      known), and from how much on routines wait
 // stdout (to app):   {type:"ready"} | {type:"tool", name, summary} | {type:"text", text}
@@ -41,6 +44,12 @@
 //                      null when it's about several
 //                    | {type:"rewritten", id, kind, text}: `kind` is replace, answer, task (it takes more than the text:
 //                      say it to the conversation) or error
+//                    | {type:"changes", changes: [{id, job, threadId, name, at, files, isPutBack}]}: what Bol changed that
+//                      can be undone, oldest first; `job` and `name` are null for the conversation, and `isPutBack`
+//                      says it's an undo, so undoing it makes the changes again
+//                    | {type:"undoCheck", id, problem, items: [{kind, path, at, isChanged, why, text}], limits: []}:
+//                      `problem` says why there's nothing to undo; an item with a `why` can't be put back
+//                    | {type:"undone", id, title, text}: what an undo did, and what it couldn't
 // Every waiting approval is sent again after `ready`.
 // {type:"mcpStatus"} on stdin asks for one; it's also sent when servers connect or mcp.json changes.
 // `control` asks the app to operate the Mac (see control.ts); it answers with
@@ -101,6 +110,8 @@ export const Command = z.discriminatedUnion('type', [
 		action: z.enum(['run', 'pause', 'resume', 'delete', 'disallow']),
 		key: z.string().optional(),
 	}),
+	z.object({ type: z.literal('checkUndo'), id: z.string() }),
+	z.object({ type: z.literal('undo'), id: z.string(), isReplacing: z.boolean() }),
 	z.object({ type: z.literal('planUsage'), percent: z.number().nullable(), limit: z.number().min(1).max(100) }),
 	z.object({
 		type: z.literal('controlResult'),

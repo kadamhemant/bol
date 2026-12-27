@@ -2,7 +2,11 @@
 // Not a shell: anything only known at run time is marked unknown, and the guard treats that as unsafe.
 
 /** A piece of a word: known text, a variable, or something only running it would tell. */
-type Piece = { text: string } | { variable: string } | { script: string | null }
+type Piece =
+	| { text: string }
+	| { variable: string }
+	/** `expansion`: what's inside a `${…}` that does more than name a variable. */
+	| { script: string | null; expansion?: string }
 export type Word = Piece[]
 
 export type ShellCommand = {
@@ -13,6 +17,26 @@ export type ShellCommand = {
 	input: string | null
 	/** Files its output is written to (`> report.txt`). */
 	writes: { word: Word; isAppend: boolean }[]
+}
+
+export const SHELLS = new Set(['sh', 'bash', 'zsh', 'dash', 'ksh', 'fish'])
+export const INTERPRETERS = /^(python[\d.]*|node|bun|deno|ruby|perl|php|osascript|swift)$/
+export const KEYWORDS = new Set(['if', 'then', 'elif', 'else', 'while', 'until', 'do', '!', '{', 'time'])
+/** Commands that run another one, with the options of theirs that take a value. */
+export const WRAPPERS: Record<string, string[]> = {
+	sudo: ['-u', '-g', '-h', '-p', '-C', '-D', '-R', '-T', '-U'],
+	doas: ['-u', '-C'],
+	env: ['-u', '-S', '-P'],
+	command: [],
+	builtin: [],
+	exec: ['-a'],
+	nohup: [],
+	nice: ['-n'],
+	caffeinate: ['-t', '-w'],
+	timeout: ['-s', '-k'],
+	gtimeout: ['-s', '-k'],
+	stdbuf: ['-i', '-o', '-e'],
+	xargs: ['-I', '-n', '-P', '-L', '-s', '-d', '-E', '-J', '-R', '-S'],
 }
 
 const VARIABLE = /^[A-Za-z_]\w*/
@@ -96,7 +120,7 @@ export function parseShell({ script }: { script: string }): { commands: ShellCom
 			const close = script.indexOf('}', i)
 			const end = close < 0 ? script.length : close
 			const name = script.slice(i + 2, end)
-			add(VARIABLE.exec(name)?.[0] === name ? { variable: name } : { script: null })
+			add(VARIABLE.exec(name)?.[0] === name ? { variable: name } : { script: null, expansion: name })
 			i = end + 1
 		} else {
 			const name = VARIABLE.exec(script.slice(i + 1))?.[0]
