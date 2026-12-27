@@ -92,8 +92,7 @@ private func events(_ lines: [String]) -> [BrainBridge.Event] {
 
 	@Test func theCodeReadsBackAsTheLink() throws {
 		let link = "https://phone.example.com/#relay=wss%3A%2F%2Frelay.example.com&room=abc&secret=0123456789"
-		let small = CIImage(cgImage: try #require(QRCode.image(text: link)))
-		let image = small.samplingNearest().transformed(by: CGAffineTransform(scaleX: 8, y: 8))
+		let image = CIImage(cgImage: try #require(QRCode.image(text: link)))
 		let detector = try #require(CIDetector(ofType: CIDetectorTypeQRCode, context: nil))
 		let read = detector.features(in: image).compactMap { ($0 as? CIQRCodeFeature)?.messageString }
 		#expect(read == [link])

@@ -1517,7 +1517,8 @@ export function phoneTasks(): PhoneTask[] {
 		.map(({ id, name, status, steps, stepsDone, progress, result }) => ({
 			job: id,
 			name,
-			status,
+			// Its session is done for now, but the task isn't: it asked something.
+			status: status === 'done' && approvals.waiting.some(({ owner }) => owner === id) ? 'waiting' : status,
 			steps,
 			stepsDone,
 			text: (status === 'running' ? progress : result).slice(0, 4000),

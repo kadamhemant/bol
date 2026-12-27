@@ -1834,6 +1834,7 @@ test('typing yes to a task on the phone sends nothing; its card does, once', asy
 			{ label: 'Body', value: 'late' },
 		],
 	})
+	expect(brain.phoneTasks().find((shown) => shown.job === job)).toMatchObject({ status: 'waiting' })
 	expect(brain.messageTaskFromPhone({ job, text: 'yes, send it' })).toBeTrue()
 	expect(brain.messageTaskFromPhone({ job: 'gone', text: 'yes' })).toBeFalse()
 	const again = await nextQuery() // its session had finished

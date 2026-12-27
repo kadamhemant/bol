@@ -67,12 +67,13 @@ enum PhonePairing: Decodable, Equatable {
 }
 
 enum QRCode {
-	/// One dot per module, to be drawn without smoothing.
+	/// Large enough that drawing it smaller keeps its edges sharp.
 	static func image(text: String) -> CGImage? {
 		let filter = CIFilter.qrCodeGenerator()
 		filter.message = Data(text.utf8)
 		filter.correctionLevel = "M"
-		guard let output = filter.outputImage else { return nil }
+		guard let small = filter.outputImage else { return nil }
+		let output = small.samplingNearest().transformed(by: CGAffineTransform(scaleX: 16, y: 16))
 		return CIContext().createCGImage(output, from: output.extent)
 	}
 }

@@ -31,7 +31,8 @@ export type PhoneMessage = z.infer<typeof PhoneMessage>
 export type PhoneTask = {
 	job: string
 	name: string
-	status: 'running' | 'done' | 'failed' | 'stopped'
+	/** `waiting`: for a card's answer. */
+	status: 'running' | 'waiting' | 'done' | 'failed' | 'stopped'
 	steps: string[]
 	stepsDone: number
 	/** What it last said while running, or its result. */

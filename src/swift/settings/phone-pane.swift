@@ -119,7 +119,7 @@ struct PhonePane: View {
 				switch pairing {
 				case .scan(let link, _):
 					if let image = QRCode.image(text: link) {
-						Image(decorative: image, scale: 1).interpolation(.none).resizable()
+						Image(decorative: image, scale: 1).interpolation(.high).resizable()
 							.frame(width: 220, height: 220).padding(12).background(.white, in: .rect(cornerRadius: 8))
 							.accessibilityLabel("Pairing code")
 					}

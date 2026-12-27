@@ -360,7 +360,13 @@ function makeTaskView({ job, line, say }: { job: string; line: Line; say: (text:
 		say,
 	})
 	const view = el('details', { className: 'task' }, el('summary', {}, name, state, bar), steps, text, reply)
-	const words = { running: 'Working', done: 'Done', failed: 'Didn’t work out', stopped: 'Stopped' }
+	const words = {
+		running: 'Working',
+		waiting: 'Waiting for your answer',
+		done: 'Done',
+		failed: 'Didn’t work out',
+		stopped: 'Stopped',
+	}
 	return {
 		view,
 		update({ task }) {
@@ -409,6 +415,8 @@ function composer({
 
 // MARK: Start
 
+// A code scanned while the page is open only changes what's after the #.
+addEventListener('hashchange', () => location.reload())
 const scanned = location.hash
 // Out of the address bar and the history at once: it's a secret, if only for a few minutes.
 if (scanned !== '') history.replaceState(null, '', location.pathname)
