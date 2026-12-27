@@ -60,7 +60,8 @@ for ARCH in "${ARCHS[@]}"; do
 done
 BIN="$ROOT/build/Bol"
 lipo -create "${SLICES[@]}" -output "$BIN"
-if [[ ${#SWIFT_FLAGS} == 0 ]] && LC_ALL=C grep -qa "BolDevHooks" "$BIN"; then
+# (By a long name: Swift packs strings of up to 15 characters into the code, where grep can't find them.)
+if [[ ${#SWIFT_FLAGS} == 0 ]] && LC_ALL=C grep -qa "com.agentbol.bol.say" "$BIN"; then
   echo "✘ The developer hooks are in a normal build"
   exit 1
 fi
