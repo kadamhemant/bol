@@ -1679,6 +1679,10 @@ export function answerApproval({
 	foreground!.say({ text, context: activeThread.notes.splice(0), seq: seq ?? lastSeq })
 }
 
+/** A connected service can take some seconds to come back after a task was asleep. */
+const GONE =
+	" If that tool isn't there, its connection is still coming back: look for it again a few times, some seconds apart. If it stays away, say so, and that nothing happened. Don't do it any other way, such as in the browser: this yes is for that call only."
+
 /** What whoever asked is told. Bol writes it, so it must not read as the user's own words. */
 function answerText({
 	waiting,
@@ -1694,7 +1698,8 @@ function answerText({
 		return `[From Bol: the user pressed No on the card "${title}". Don't do it, or anything like it another way. Carry on with whatever else is left, then say in a few words how things stand.]`
 	if (waiting.held == null)
 		return `[From Bol: the user pressed Yes on the card "${title}". Do exactly what it said, once, then say it's done.]`
-	const call = `[From Bol: the user pressed Yes on the card "${title}". Make exactly the same ${waiting.held.name} call again now, once, with the same input as before, then say it's done.`
+	const isService = waiting.held.name.startsWith('mcp__')
+	const call = `[From Bol: the user pressed Yes on the card "${title}". Make exactly the same ${waiting.held.name} call again now, once, with the same input as before, then say it's done.${isService ? GONE : ''}`
 	if (edited == null) return call + ']'
 	const { input } = waiting.held
 	const changes = Object.keys(edited).filter((key) => edited[key] !== input[key])
