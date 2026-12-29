@@ -17,6 +17,7 @@ FLAGS=()
   -Xswiftc -F -Xswiftc "$DEV/Frameworks" -Xlinker -F -Xlinker "$DEV/Frameworks"
   -Xlinker -rpath -Xlinker "$DEV/Frameworks" -Xlinker -rpath -Xlinker "$DEV/usr/lib"
 )
+assets/fetch-wake.sh
 # With the hands-free trial (see build.sh) and then without, so what's left in .build is a normal build.
 for HANDS_FREE in 1 0; do
   BOL_HANDS_FREE=$HANDS_FREE swift test "${FLAGS[@]}" 2>&1 | grep -E "✔|✘|error:|Test run"

@@ -48,11 +48,13 @@ final class Controller {
 		case speaking(then: ListenMode?)
 
 		/// `isInterruptible`: Bol may listen for you while it speaks (a trial, see hands-free.swift; false without it).
-		func needsMic(isInterruptible: Bool) -> Bool {
+		/// `isWakeable`: Bol waits for its wake phrase (a trial too, see wake-phrase.swift).
+		func needsMic(isInterruptible: Bool, isWakeable: Bool = false) -> Bool {
 			switch self {
 			case .listening: return true
 			case .speaking: return isInterruptible
-			case .starting, .idle, .typing, .thinking, .rewriting: return false
+			case .idle, .thinking: return isWakeable
+			case .starting, .typing, .rewriting: return false
 			}
 		}
 
@@ -81,6 +83,8 @@ final class Controller {
 		let session: SpeechToTextSession
 		/// Nobody pressed a key to start it, so it may not be you talking.
 		let isHandsFree: Bool
+		/// The wake phrase started it: a pause sends it, and the phrase isn't part of it.
+		let isWoken: Bool
 		let startedAt = Date()
 		var lastChangeAt = Date()
 		var segments: [String] = []
@@ -95,10 +99,11 @@ final class Controller {
 		var isRevealed = true
 		var tick: Timer?
 
-		init(mode: ListenMode, session: SpeechToTextSession, isHandsFree: Bool) {
+		init(mode: ListenMode, session: SpeechToTextSession, isHandsFree: Bool, isWoken: Bool) {
 			self.mode = mode
 			self.session = session
 			self.isHandsFree = isHandsFree
+			self.isWoken = isWoken
 		}
 
 		var rawText: String {
@@ -109,7 +114,10 @@ final class Controller {
 
 		/// The utterance, or "" if it has no actual words.
 		var commandText: String {
-			let raw = rawText
+			var raw = rawText
+			#if BOL_HANDS_FREE
+				if isWoken { raw = WakeText.request(in: raw) }
+			#endif
 			let words = raw.trimmingCharacters(in: CharacterSet.whitespacesAndNewlines.union(.punctuationCharacters))
 			return words.isEmpty ? "" : raw
 		}
@@ -314,6 +322,9 @@ final class Controller {
 	#if BOL_HANDS_FREE
 		private let handsFree = HandsFree.shared
 		private var handsFreeCheck: Timer?
+		private let wake = WakeListener.shared
+		/// The mic failed while Bol waited for the phrase: not before then again.
+		private var wakeRetryAt = Date.distantPast
 	#endif
 
 	init(config: Config) {
@@ -363,6 +374,7 @@ final class Controller {
 			self.audioQueue.async {
 				#if BOL_HANDS_FREE
 					self.handsFree.hear(pcm: data, at: capturedAt)
+					self.wake.hear(pcm: data)
 				#endif
 				self.ring.append(data)
 				if self.ring.count > self.ringCapacity { self.ring.removeFirst(self.ring.count - self.ringCapacity) }
@@ -701,6 +713,7 @@ final class Controller {
 			applyDictation(settings: newConfig.dictation)
 			#if BOL_HANDS_FREE
 				if newConfig.handsFree.isInterruptEnabled { handsFree.prepare() }
+				if newConfig.handsFree.isWakeEnabled { wake.prepare() }
 				updateMic()
 			#endif
 			TextToSpeechProviders.warmUp(config: newConfig)
@@ -888,7 +901,7 @@ final class Controller {
 
 	private var isMicNeeded: Bool {
 		#if BOL_HANDS_FREE
-			return state.needsMic(isInterruptible: isInterruptible)
+			return state.needsMic(isInterruptible: isInterruptible, isWakeable: isWakeable)
 		#else
 			return state.needsMic(isInterruptible: false)
 		#endif
@@ -942,6 +955,30 @@ final class Controller {
 			speaker.onPlayed = { [handsFree] buffer, time in handsFree.played(buffer: buffer, at: time) }
 			handsFree.onInterrupt = { [weak self] in self?.interrupted() }
 			if config.handsFree.isInterruptEnabled { handsFree.prepare() }
+			wake.onWake = { [weak self] in self?.woken() }
+			if config.handsFree.isWakeEnabled { wake.prepare() }
+		}
+
+		/// The mic is open for the wake phrase.
+		var isWaitingForPhrase: Bool { wake.isListening }
+
+		private var isWakeable: Bool {
+			switch state {
+			case .idle, .thinking: break
+			case .starting, .typing, .rewriting, .listening, .speaking: return false
+			}
+			guard config.handsFree.isWakeEnabled, Date() >= wakeRetryAt else { return false }
+			return HandsFreeConditions.now(isReady: wake.model == .ready).allowWake(settings: config.handsFree)
+		}
+
+		/// You said the phrase: Bol listens, as after ⌘J, and a pause sends what you ask.
+		private func woken() {
+			switch state {
+			case .idle, .thinking: break
+			case .starting, .typing, .rewriting, .listening, .speaking: return
+			}
+			NSSound(named: "Tink")?.play()
+			beginListening(mode: .manual, isHandsFree: true, isWoken: true, leadSeconds: WakeTuning.leadSeconds)
 		}
 
 		private func updateInterrupting() {
@@ -950,12 +987,24 @@ final class Controller {
 			} else {
 				handsFree.end()
 			}
-			guard case .speaking = state, config.handsFree.isInterruptEnabled else {
+			switch state {
+			case .idle where audio.isRunning, .thinking where audio.isRunning:
+				wake.begin(isOnlyMeasuring: config.handsFree.isOnlyMeasuring)
+				wake.count()
+			default: wake.end()
+			}
+			let isCheckNeeded: Bool
+			switch state {
+			case .speaking: isCheckNeeded = config.handsFree.isInterruptEnabled
+			case .idle, .thinking: isCheckNeeded = config.handsFree.isWakeEnabled
+			case .starting, .typing, .rewriting, .listening: isCheckNeeded = false
+			}
+			guard isCheckNeeded else {
 				handsFreeCheck?.invalidate()
 				handsFreeCheck = nil
 				return
 			}
-			// The screen may lock, or a call may start, while Bol speaks.
+			// The screen may lock, or a call may start, while Bol speaks or waits.
 			guard handsFreeCheck == nil else { return }
 			handsFreeCheck = Timer.scheduledTimer(
 				withTimeInterval: HandsFreeTuning.recheckSeconds, repeats: true
@@ -981,6 +1030,10 @@ final class Controller {
 	/// The mic didn't open (or stopped working): stop listening and say why.
 	private func micFailed(error: Error) {
 		Log.info(message: "audio: start failed: \(error.localizedDescription)")
+		#if BOL_HANDS_FREE
+			wakeRetryAt = Date().addingTimeInterval(WakeTuning.retrySeconds)
+			wake.end()
+		#endif
 		guard case .listening = state else { return }
 		abortListening()
 		goIdle()
@@ -990,11 +1043,13 @@ final class Controller {
 	// MARK: Listening
 
 	/// `isHandsFree`: no key press started it. `leadSeconds` of what was said before now are in the ring buffer.
-	private func beginListening(mode: ListenMode, isHandsFree: Bool = false, leadSeconds: Double = 0) {
+	private func beginListening(
+		mode: ListenMode, isHandsFree: Bool = false, isWoken: Bool = false, leadSeconds: Double = 0
+	) {
 		endListeningSession()
 		let provider = SpeechToTextProviders.active(config: config)
 		let session = provider.makeSession(config: config)
-		let current = Listening(mode: mode, session: session, isHandsFree: isHandsFree)
+		let current = Listening(mode: mode, session: session, isHandsFree: isHandsFree, isWoken: isWoken)
 		if case .dictation = mode { current.isRevealed = false }
 		listening = current
 		hud.model.attachments = pendingFiles
@@ -1094,13 +1149,22 @@ final class Controller {
 		}
 		let silenceSeconds = Date().timeIntervalSince(current.lastChangeAt)
 		let hasCommand = !current.commandText.isEmpty || current.hasHeardSpeech
+		#if BOL_HANDS_FREE
+			if current.isWoken, hasCommand, silenceSeconds > WakeTuning.pauseSeconds {
+				finishListening()
+				return
+			}
+		#endif
 		let noSpeechTimeout: Double
 		switch current.mode {
+		#if BOL_HANDS_FREE
+			case .manual where current.isWoken: noSpeechTimeout = WakeTuning.noRequestSeconds
+		#endif
 		case .followUp: noSpeechTimeout = config.followUpSeconds
 		case .manual, .selection: noSpeechTimeout = Constants.manualNoSpeechTimeout
 		case .dictation: noSpeechTimeout = Constants.maxUtteranceSeconds  // you decide when it ends
 		}
-		// Pauses never end a turn: once you've said something, only Enter (or the length cap) sends it.
+		// Unless the wake phrase began it, pauses never end a turn: only Enter (or the length cap) sends it.
 		if !hasCommand, silenceSeconds > noSpeechTimeout, !pendingFiles.isEmpty, current.mode.isForBol {
 			finishListening()  // nothing said, but files were dropped: they go on their own
 		} else if !hasCommand, silenceSeconds > noSpeechTimeout {

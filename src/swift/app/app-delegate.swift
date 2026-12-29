@@ -394,6 +394,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 				count == 0 ? "Bol will come back when it's done" : "\(count) task\(count == 1 ? "" : "s") running",
 				.green
 			)
+		#if BOL_HANDS_FREE
+			case .idle where controller.isWaitingForPhrase:
+				(title, detail, color) = (
+					"Ready · waiting for “\(WakeTuning.phrase)”",
+					"Say it, or press \(ShortcutState.shared.talkText), anywhere to talk", .green
+				)
+		#endif
 		case .idle:
 			(title, detail, color) =
 				config.isSilentMode

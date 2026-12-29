@@ -36,27 +36,43 @@ struct ListeningPane: View {
 	private struct HandsFreeSection: View {
 		@ObservedObject var model: SettingsModel
 		@ObservedObject private var handsFree = HandsFree.shared
+		@ObservedObject private var wake = WakeListener.shared
 
 		var body: some View {
 			SettingsGroup(
 				title: "Hands-free (trial)",
 				footer:
-					"The microphone is open while Bol speaks, and macOS shows its orange dot. Bol's voice is taken out on "
-					+ "this Mac, and nothing is kept. When it hears you, Bol goes quiet and listens; press Return to send. "
+					"With “\(WakeTuning.phrase)” on, the microphone is open all the time Bol is free, and macOS shows its "
+					+ "orange dot. Until Bol hears the phrase, sound is checked on this Mac and nothing is kept or sent. "
+					+ "Then it listens, and a pause sends your request. It rests while the screen is locked, another app "
+					+ "uses the microphone, or the microphone is a Bluetooth one.\n\n"
+					+ "To interrupt, the microphone is open while Bol speaks, and Bol's voice is taken out on this Mac. "
+					+ "When it hears you, Bol goes quiet and listens; press Return to send. "
 					+ "Bluetooth headphones may sound worse while the microphone is open."
 			) {
+				SettingsRow("Say “\(WakeTuning.phrase)” to talk", icon: "mic.badge.plus", help: wakeStatus) {
+					toggle($model.config.handsFree.isWakeEnabled)
+				}
+				if model.config.handsFree.isWakeEnabled {
+					SettingsRow("Heard since Bol opened", icon: "chart.bar", help: wakeCounts) {
+						Button("Reset") { wake.resetCounts() }.buttonStyle(SubtleButtonStyle())
+					}
+				}
 				SettingsRow("Interrupt by talking", icon: "waveform.badge.mic", help: status) {
 					toggle($model.config.handsFree.isInterruptEnabled)
 				}
-				if model.config.handsFree.isInterruptEnabled {
+				if model.config.handsFree.isInterruptEnabled || model.config.handsFree.isWakeEnabled {
 					SettingsRow("Pause on battery", icon: "battery.50") {
 						toggle($model.config.handsFree.isPausedOnBattery)
 					}
 					SettingsRow(
-						"Only count", icon: "number", help: "Bol speaks on, and counts what would have stopped it"
+						"Only count", icon: "number",
+						help: "Bol carries on, and counts what would have stopped or woken it"
 					) {
 						toggle($model.config.handsFree.isOnlyMeasuring)
 					}
+				}
+				if model.config.handsFree.isInterruptEnabled {
 					SettingsRow("Since Bol opened", icon: "chart.bar", help: counts) {
 						Button("Reset") { handsFree.resetCounts() }.buttonStyle(SubtleButtonStyle())
 					}
@@ -71,6 +87,19 @@ struct ListeningPane: View {
 			case .ready: return "Ready"
 			case .failed(let reason): return reason
 			}
+		}
+
+		private var wakeStatus: String {
+			switch wake.model {
+			case .missing: return "Bol listens for it whenever it's free"
+			case .loading: return "Getting ready…"
+			case .ready: return "Ready"
+			case .failed: return "It couldn't be loaded. Build this trial again."
+			}
+		}
+
+		private var wakeCounts: String {
+			"\(wake.wakes) in \(Int(wake.seconds / 60)) min of waiting"
 		}
 
 		private var counts: String {

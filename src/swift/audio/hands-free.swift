@@ -9,6 +9,8 @@
 
 	struct HandsFreeSettings: Codable, Equatable {
 		var isInterruptEnabled = false
+		/// Say the wake phrase instead of pressing ⌘J (wake-phrase.swift).
+		var isWakeEnabled = false
 		var isPausedOnBattery = true
 		/// Count what would have interrupted Bol, and let it speak on.
 		var isOnlyMeasuring = false
@@ -113,17 +115,26 @@
 		var isLocked = false
 		var isMicUsedElsewhere = false
 		var isOnBattery = false
+		/// Bluetooth headphones play worse while their mic is open, so Bol doesn't wait on one all day.
+		var isMicBluetooth = false
 
 		func allow(settings: HandsFreeSettings) -> Bool {
-			settings.isInterruptEnabled && isReady && !isLocked && !isMicUsedElsewhere
-				&& !(isOnBattery && settings.isPausedOnBattery)
+			settings.isInterruptEnabled && isFree(settings: settings)
+		}
+
+		func allowWake(settings: HandsFreeSettings) -> Bool {
+			settings.isWakeEnabled && !isMicBluetooth && isFree(settings: settings)
+		}
+
+		private func isFree(settings: HandsFreeSettings) -> Bool {
+			isReady && !isLocked && !isMicUsedElsewhere && !(isOnBattery && settings.isPausedOnBattery)
 		}
 
 		static func now(isReady: Bool) -> HandsFreeConditions {
 			HandsFreeConditions(
 				isReady: isReady, isLocked: Notifications.isAway, isMicUsedElsewhere: isMicUsedByAnotherApp,
 				isOnBattery: IOPSGetProvidingPowerSourceType(nil)?.takeUnretainedValue() as String?
-					== kIOPMBatteryPowerKey)
+					== kIOPMBatteryPowerKey, isMicBluetooth: AudioCapture.isInputBluetooth)
 		}
 
 		/// Asks Core Audio which programs record. When it can't say (before macOS 14.2), the answer is yes: a call comes

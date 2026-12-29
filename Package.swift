@@ -2,9 +2,15 @@
 import Foundation
 import PackageDescription
 
-// A trial that isn't in normal or release builds: interrupting Bol by talking (src/swift/audio/hands-free.swift).
+// A trial that isn't in normal or release builds: interrupting Bol by talking and waking it with a phrase
+// (src/swift/audio/hands-free.swift and wake-phrase.swift).
 let isHandsFree = ProcessInfo.processInfo.environment["BOL_HANDS_FREE"] == "1"
 let trial: [SwiftSetting] = isHandsFree ? [.define("BOL_HANDS_FREE")] : []
+
+// Declarations only: the library itself is fetched by assets/fetch-wake.sh and opened when it's needed.
+let wakeTargets: [Target] =
+	isHandsFree ? [.target(name: "CSherpaOnnx", path: "src/c/sherpa-onnx", exclude: ["LICENSE"])] : []
+let wakeDependencies: [Target.Dependency] = isHandsFree ? ["CSherpaOnnx"] : []
 
 let package = Package(
 	name: "Bol",
@@ -16,7 +22,7 @@ let package = Package(
 	targets: [
 		.executableTarget(
 			name: "Bol",
-			dependencies: [.product(name: "FluidAudio", package: "FluidAudio")],
+			dependencies: [.product(name: "FluidAudio", package: "FluidAudio")] + wakeDependencies,
 			path: "src/swift",
 			swiftSettings: trial,
 			linkerSettings: [
@@ -25,6 +31,6 @@ let package = Package(
 				.linkedFramework("ServiceManagement"),
 			]
 		),
-		.testTarget(name: "BolTests", dependencies: ["Bol"], path: "tests/swift", swiftSettings: trial),
-	]
+		.testTarget(name: "BolTests", dependencies: ["Bol"], path: "tests/swift", exclude: ["wake"], swiftSettings: trial),
+	] + wakeTargets
 )

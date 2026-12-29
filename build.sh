@@ -7,13 +7,15 @@
 # BOL_UNIVERSAL=1 (arm64 + x86_64 app and brain, as release.sh builds; default: this Mac's architecture only),
 # BOL_DEV_HOOKS=1 (for tests and demo recordings: other programs can then give Bol requests as if the user had
 # spoken, so such a build goes to build/dev/Bol.app and can't be installed or signed for release).
-# BOL_HANDS_FREE=1 (a trial: interrupt Bol by talking, off until you turn it on in Settings → Listening; such a build
+# BOL_HANDS_FREE=1 (a trial: interrupt Bol by talking, and say "Hey Hemu" instead of pressing ⌘J, both off until you
+# turn them on in Settings → Listening; Apple silicon only; such a build
 # goes to build/hands-free/Bol.app and can't be installed or signed for release).
 set -euo pipefail
 cd "$(dirname "$0")"
 ROOT="$PWD"
 APP="$ROOT/build/Bol.app"
 BRAIN="$ROOT/build/brain"
+MIC_USE="Bol listens to your voice when you press ⌘J."
 SWIFT_FLAGS=()
 if [[ "${BOL_DEV_HOOKS:-0}" == 1 ]]; then
   [[ -z "${BOL_SIGN_IDENTITY:-}" && $# == 0 ]] || { echo "✘ A build with BOL_DEV_HOOKS can't be signed for release, installed or run from here"; exit 1; }
@@ -24,6 +26,8 @@ fi
 if [[ "${BOL_HANDS_FREE:-0}" == 1 ]]; then
   [[ -z "${BOL_SIGN_IDENTITY:-}" && $# == 0 && ${#SWIFT_FLAGS} == 0 ]] || { echo "✘ A build with BOL_HANDS_FREE can't be signed for release, installed or run from here, or have the developer hooks"; exit 1; }
   APP="$ROOT/build/hands-free/Bol.app"  # Package.swift reads BOL_HANDS_FREE
+  MIC_USE="Bol listens when you press ⌘J and, if you turn it on, waits for you to say Hey Hemu."
+  assets/fetch-wake.sh
 fi
 VERSION="${BOL_VERSION:-0.1.0}"
 BUILD="${BOL_BUILD:-1}"
@@ -72,7 +76,7 @@ if [[ ${#SWIFT_FLAGS} == 0 ]] && LC_ALL=C grep -qa "com.agentbol.bol.say" "$BIN"
   exit 1
 fi
 
-if [[ "${BOL_HANDS_FREE:-0}" != 1 ]] && LC_ALL=C grep -qa "Speaking, and listening for you" "$BIN"; then
+if [[ "${BOL_HANDS_FREE:-0}" != 1 ]] && LC_ALL=C grep -qaE "Speaking, and listening for you|Heard since Bol opened" "$BIN"; then
   echo "✘ The hands-free trial is in a normal build"
   exit 1
 fi
@@ -92,6 +96,11 @@ mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources/brain"
 cp "$BIN" "$APP/Contents/MacOS/Bol"
 iconutil -c icns "$ICONSET" -o "$APP/Contents/Resources/bol.icns"
 cp "$BRAIN/bol-brain" "$APP/Contents/Resources/brain/"
+if [[ "${BOL_HANDS_FREE:-0}" == 1 ]]; then
+  mkdir -p "$APP/Contents/Frameworks"
+  cp "$ROOT/.build/wake/lib/"*.dylib "$APP/Contents/Frameworks/"
+  cp -R "$ROOT/.build/wake/model" "$APP/Contents/Resources/wake"
+fi
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -107,7 +116,7 @@ cat > "$APP/Contents/Info.plist" <<PLIST
   <key>CFBundleVersion</key><string>$BUILD</string>
   <key>LSMinimumSystemVersion</key><string>14.0</string>
   <key>LSUIElement</key><true/>
-  <key>NSMicrophoneUsageDescription</key><string>Bol listens to your voice when you press ⌘J.</string>
+  <key>NSMicrophoneUsageDescription</key><string>$MIC_USE</string>
   <key>NSAudioCaptureUsageDescription</key><string>Bol turns other apps' sound down while you talk to it and while it speaks.</string>
   <key>NSAppleEventsUsageDescription</key><string>Bol controls other apps on your behalf when you ask it to.</string>
 </dict>
@@ -134,6 +143,7 @@ else
   [[ -n "$IDENTITY" ]] || echo "→ Signing (ad-hoc; permissions may reset after rebuilds)"
   SIGN=(--force --sign "${IDENTITY:--}")
   codesign "${SIGN[@]}" "$APP/Contents/Resources/brain/bol-brain" >/dev/null
+  for LIBRARY in "$APP"/Contents/Frameworks/*.dylib(N); do codesign "${SIGN[@]}" "$LIBRARY" >/dev/null; done
   codesign "${SIGN[@]}" --identifier com.agentbol.bol "$APP" >/dev/null
 fi
 

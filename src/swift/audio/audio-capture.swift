@@ -276,6 +276,19 @@ final class AudioCapture {
 		return InputDevice(id: device, channelCount: buffers.reduce(0) { $0 + Int($1.mNumberChannels) })
 	}
 
+	#if BOL_HANDS_FREE
+		static var isInputBluetooth: Bool {
+			guard let input = defaultInput() else { return false }
+			var address = AudioObjectPropertyAddress(
+				mSelector: kAudioDevicePropertyTransportType, mScope: kAudioObjectPropertyScopeGlobal,
+				mElement: kAudioObjectPropertyElementMain)
+			var kind: UInt32 = 0
+			var size = UInt32(MemoryLayout<UInt32>.size)
+			guard AudioObjectGetPropertyData(input.id, &address, 0, nil, &size, &kind) == noErr else { return false }
+			return kind == kAudioDeviceTransportTypeBluetooth || kind == kAudioDeviceTransportTypeBluetoothLE
+		}
+	#endif
+
 	private static func string(property: AudioObjectPropertySelector, of object: AudioObjectID) -> String? {
 		var address = AudioObjectPropertyAddress(
 			mSelector: property, mScope: kAudioObjectPropertyScopeGlobal, mElement: kAudioObjectPropertyElementMain)
