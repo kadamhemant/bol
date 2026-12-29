@@ -31,6 +31,7 @@ import {
 } from './constants'
 import { makeCodexTool, THREAD_CODEX_PROMPT } from './codex'
 import { applyEdits, cardOf, loadCards, saveCards } from './approval-card'
+import { Pages } from './browser'
 import { ChangeLog } from './changes'
 import { Approvals, isYes, makeGuard, type Waiting } from './guard'
 import { answerElicitation, signIn } from './mcp-sign-in'
@@ -144,6 +145,7 @@ type Request = {
 }
 
 /** What the user was asked about, and said yes to (see guard.ts). */
+const pages = new Pages()
 const approvals = new Approvals({
 	onWaiting: (waiting) => {
 		sendApproval({ waiting })
@@ -481,6 +483,7 @@ class Conversation {
 			owner: job,
 			approvals,
 			run,
+			pages,
 			recorder: {
 				isAboutRecords: (call) => changes.isAboutRecords(call),
 				starts: ({ id, ...call }) =>
@@ -490,8 +493,14 @@ class Conversation {
 		const recorded: HookCallbackMatcher = {
 			hooks: [
 				async (event) => {
-					if (event.hook_event_name === 'PostToolUse')
+					if (event.hook_event_name === 'PostToolUse') {
+						pages.returned({
+							name: event.tool_name,
+							input: event.tool_input,
+							response: event.tool_response,
+						})
 						await changes.after({ call: event.tool_use_id, response: event.tool_response })
+					}
 					if (event.hook_event_name === 'PostToolUseFailure') await changes.after({ call: event.tool_use_id })
 					return {}
 				},

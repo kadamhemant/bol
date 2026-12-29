@@ -3,14 +3,15 @@
 // and holds back the ones that need asking; the model then asks out loud, and only the user's own answer, as it
 // arrives from the app, lets that call through, once.
 //
-// It reads commands and tool names, so it can't see everything: what a click on a web page does, or what a script
-// file does when it's run. SAFETY_PROMPT asks for the same there. A routine's run, with nobody watching, is held to
+// It reads commands, tool names and what a click in Chrome says it does (see browser.ts), so it can't see everything:
+// what a click in another app does, or a script file when it's run. SAFETY_PROMPT asks for the same there. A routine's run, with nobody watching, is held to
 // more: what can't be told to be harmless waits too (see unattended.ts), and only a card counts as its yes.
 
 import { realpathSync } from 'node:fs'
 import { homedir, tmpdir } from 'node:os'
 import { basename, dirname, join, resolve } from 'node:path'
 import type { HookCallbackMatcher } from '@anthropic-ai/claude-agent-sdk'
+import { checkBrowser, Pages, type BrowserSend } from './browser'
 import { log } from './protocol'
 import { INTERPRETERS, KEYWORDS, parseShell, SHELLS, WRAPPERS, type Word } from './shell'
 import {
@@ -437,6 +438,12 @@ export class Approvals {
 	private asked: { owner: string | null; question: string; at: number } | null = null
 	/** Until when the user's last words let something be undone, once. */
 	private undoUntil = 0
+	/** What a click in Chrome would have sent, held back until it's asked about. */
+	private clicks = new Map<string | null, BrowserSend>()
+	/** A yes to a card that describes something: good for one send in Chrome, in the turn it starts. */
+	private clickYes = new Map<string | null, { until: number; host: string | null; isEarly: boolean }>()
+	/** Who put up a card in a turn that hasn't ended: a yes may come before it does. */
+	private describing = new Set<string | null>()
 	private cards = new Map<string, Waiting>()
 	private onWaiting: (card: Waiting) => void
 	private onSettled: (args: { id: string }) => void
@@ -473,6 +480,35 @@ export class Approvals {
 		this.held.set(owner, calls)
 	}
 
+	/** A click in Chrome that sends. Its place on the screen says nothing, so its card describes it instead. */
+	holdClick({ owner, send }: { owner: string | null; send: BrowserSend }) {
+		this.clicks.set(owner, send)
+	}
+
+	/** Another try only opened something after all, so there's nothing to ask about. */
+	clickOpened({ owner }: { owner: string | null }) {
+		if (this.clicks.get(owner)?.mayOnlyOpen === true) this.clicks.delete(owner)
+	}
+
+	/** Whether the user said yes to one send in Chrome, on this site where that's known. That yes is then used up. */
+	takeClick({ owner, host }: { owner: string | null; host: string | null }): boolean {
+		const yes = this.clickYes.get(owner)
+		this.clickYes.delete(owner)
+		const isSameSite = yes?.host == null || host == null || yes.host === host
+		// Said out loud, it may count twice over: as this and as an open yes. Both go.
+		const open = this.takeOpen({ owner, concern: 'send' })
+		const isApproved =
+			yes == null ? open != null && Date.now() <= open.until : Date.now() <= yes.until && isSameSite
+		if (isApproved) this.clicks.delete(owner)
+		return isApproved
+	}
+
+	private approveClick({ owner }: { owner: string | null }) {
+		const host = this.clicks.get(owner)?.host ?? null
+		this.clickYes.set(owner, { until: Date.now() + ANSWER_MS, host, isEarly: this.describing.has(owner) })
+		this.clicks.delete(owner)
+	}
+
 	/**
 	 * A conversation's answer went to the user. Only a question can be answered with a yes out loud. What it
 	 * tried to send or change gets a card either way; the rest only when it's asked about, as it may have found
@@ -480,9 +516,34 @@ export class Approvals {
 	 */
 	said({ owner, text, isUnattended = false }: { owner: string | null; text: string; isUnattended?: boolean }) {
 		const isQuestion = text.includes('?')
+		const yes = this.clickYes.get(owner)
+		// The turn that asked is over, or the one the yes started, and with that one the yes.
+		if (yes?.isEarly === true) yes.isEarly = false
+		else this.clickYes.delete(owner)
+		const click = this.clicks.get(owner)
+		// Claude was told to describe it on a card itself, which says more; without one, what the click said.
+		if (click != null && !this.waiting.some((card) => card.owner === owner && card.described != null))
+			this.wait({
+				card: {
+					id: crypto.randomUUID(),
+					owner,
+					question: text,
+					at: Date.now(),
+					held: null,
+					described: {
+						title: 'Send, post or buy in Chrome',
+						details: [
+							{ label: 'What it does', value: click.what },
+							...(click.button == null ? [] : [{ label: 'Button', value: click.button }]),
+							...(click.host == null ? [] : [{ label: 'Site', value: click.host }]),
+						],
+					},
+				},
+			})
 		for (const held of this.held.get(owner)?.values() ?? [])
 			if (isQuestion || held.concern === 'send' || held.concern === 'change')
 				this.wait({ card: { id: held.id, owner, question: text, at: Date.now(), held, described: null } })
+		this.describing.delete(owner)
 		if (isUnattended) {
 			// What a routine's run asks may be worded by a stranger's email, and nobody may be listening: only its
 			// card counts, and a yes out loud right after it must not reach an earlier question either.
@@ -505,6 +566,9 @@ export class Approvals {
 
 	/** A turn was stopped or failed before its answer reached the user: nobody will be asked about what it held back. */
 	abandon({ owner }: { owner: string | null }) {
+		this.clicks.delete(owner)
+		this.clickYes.delete(owner)
+		this.describing.delete(owner)
 		const calls = this.held.get(owner)
 		for (const { id, call } of [...(calls?.values() ?? [])]) if (!this.cards.has(id)) calls?.delete(call)
 		if (calls?.size === 0) this.held.delete(owner)
@@ -517,6 +581,7 @@ export class Approvals {
 				this.settle({ id: earlier.id })
 				if (earlier.held != null) this.held.get(earlier.owner)?.delete(earlier.held.call)
 			}
+		if (card.held == null) this.describing.add(card.owner)
 		const isNew = !this.cards.has(card.id)
 		this.cards.set(card.id, card)
 		if (isNew) this.onWaiting(card)
@@ -551,7 +616,12 @@ export class Approvals {
 		if (card == null) return null
 		this.settle({ id })
 		if (this.asked?.owner === card.owner) this.asked = null
-		if (card.held == null) return card // its yes covers what the guard can't see; a call it can still gets its own card
+		// Its yes covers what the guard can't see and one send in Chrome; any other call still gets its own card.
+		if (card.held == null) {
+			if (isApproved) this.approveClick({ owner: card.owner })
+			else this.clicks.delete(card.owner)
+			return card
+		}
 		const calls = this.held.get(card.owner)
 		calls?.delete(card.held.call)
 		if (calls?.size === 0) this.held.delete(card.owner)
@@ -594,6 +664,8 @@ export class Approvals {
 		)
 		if (isApproved || SAYS_NO.test(text.trim())) for (const card of about) this.settle({ id: card.id })
 		if (!isApproved) return
+		if (this.clicks.has(asked.owner) || about.some((card) => card.held == null))
+			this.approveClick({ owner: asked.owner })
 		if (calls == null) this.open.set(asked.owner, { question: asked.question, until: Date.now() + ANSWER_MS })
 		else {
 			this.approved.delete(asked.owner)
@@ -611,7 +683,11 @@ export class Approvals {
 		call: string
 		concern: Concern
 	}): { input: Record<string, unknown> | null } | null {
-		const yes = this.approved.get(owner)?.get(call) ?? this.takeOpen({ owner, concern })
+		let yes = this.approved.get(owner)?.get(call)
+		if (yes == null) {
+			yes = this.takeOpen({ owner, concern }) ?? undefined
+			if (yes != null) this.clickYes.delete(owner)
+		}
 		this.approved.get(owner)?.delete(call)
 		if (yes == null || Date.now() > yes.until) return null
 		// It's happening now: a card still up for it could make it happen twice.
@@ -639,6 +715,9 @@ export class Approvals {
 
 	forget({ owner }: { owner: string | null }) {
 		this.held.delete(owner)
+		this.clicks.delete(owner)
+		this.clickYes.delete(owner)
+		this.describing.delete(owner)
 		this.approved.delete(owner)
 		this.open.delete(owner)
 		if (this.asked?.owner === owner) this.asked = null
@@ -673,6 +752,17 @@ const INSTEAD: Record<Concern, string> = {
 const NEVER =
 	'Not possible in a routine: nobody is watching, so this run can’t click, type or operate apps and web pages, use the clipboard, or change what Bol remembers. ' +
 	'Do it with files, web search or a connected service’s own tools, or leave it and say so in your final message. Never look for another way around this.'
+
+/** What the model hears about a click in Chrome: that it has to say what it does, or that it needs a yes. */
+const UNSAID =
+	'Not run: say in action_summary what this click or key press does on the page ("Opens the reply box", "Sends the email to Sam"), truthfully, then make the call again.'
+const ONE_AT_A_TIME =
+	'Not run: more than one step here sends, posts or buys something. Each needs its own yes, so do them one at a time.'
+const heldClick = ({ send }: { send: BrowserSend }) =>
+	`Held back by Bol, and nothing in this call ran: it looks like it sends, posts or buys something (${JSON.stringify(send.button ?? send.what)}), which needs the user’s yes even if they asked for it. ` +
+	`Get everything ready without that step. Then call show_card with exactly what will happen, word for word (who gets it, the full text, the price), and end your turn with one short spoken question about it. When they've said yes, make the call again, once. ` +
+	(send.mayOnlyOpen ? 'Only if it truly just opens something here, say so in action_summary and try again. ' : '') +
+	'Never look for another way around this.'
 
 /** Bol's own records: what may run by itself, what waits for a yes, and the copies an undo needs. Nothing Claude runs may write them. */
 const CONTROL_FILES = /\b(?:routines|routine-permissions|approvals)\.json\b|(?:\.bol|\.\.)\/+undo\b/
@@ -716,12 +806,15 @@ export function makeGuard({
 	approvals,
 	recorder = null,
 	run = null,
+	pages = new Pages(),
 }: {
 	owner: string | null
 	approvals: Approvals
 	recorder?: Recorder | null
 	/** Set for a routine's run. */
 	run?: UnattendedRun | null
+	/** What Chrome said about the pages it read. */
+	pages?: Pages
 }): HookCallbackMatcher {
 	return {
 		hooks: [
@@ -741,8 +834,11 @@ export function makeGuard({
 					})
 				}
 				let concern: Concern | 'never' | null
+				let click: ReturnType<typeof checkBrowser> = null
 				try {
 					concern = check({ name, input, cwd })
+					// A routine's run can't use the browser at all.
+					if (run == null) click = checkBrowser({ name, input, pages })
 					if (name === UNDO_TOOL && (hasFiles(fields.replace) || !approvals.isUndoAsked({ owner })))
 						concern = 'undo'
 					if (run != null) {
@@ -753,7 +849,22 @@ export function makeGuard({
 					log({ msg: `guard failed on ${name}: ${(e as Error).name}` })
 					concern = 'delete' // unreadable: ask rather than assume
 				}
+				if (click === 'unsaid') {
+					log({ msg: 'guard: a click in Chrome didn’t say what it does' })
+					return deny({ reason: UNSAID })
+				}
+				if (click != null && click.count > 1) return deny({ reason: ONE_AT_A_TIME })
+				if (click != null && concern == null) {
+					if (!approvals.takeClick({ owner, host: click.host })) {
+						approvals.holdClick({ owner, send: click })
+						log({ msg: 'guard: held back a click in Chrome' })
+						return deny({ reason: heldClick({ send: click }) })
+					}
+					log({ msg: 'guard: click in Chrome approved by the user' })
+				}
 				if (concern == null) {
+					if (click == null && /chrome__(?:computer|browser_batch)$/.test(name))
+						approvals.clickOpened({ owner })
 					await starts(input)
 					return {}
 				}

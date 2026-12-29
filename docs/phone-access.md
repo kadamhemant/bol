@@ -47,6 +47,8 @@ Only standard primitives, from WebCrypto: P-256 ECDH, HKDF and HMAC with SHA-256
 - **A Yes is a passkey signature with user verification**, over the exact text of that card, a number that works once and
   this connection. The Mac checks it, checks that the card still reads the same, and only then answers it as the card's
   own button would (`answerApproval`). `guard.ts` still decides what needs a yes, and a yes lets through that call once.
+- **What needs a Yes:** the same as on the Mac. Clicks in Chrome that look like Send, Post or Buy are held back, going by
+  the button's label and what Claude says the click does, so some can be missed. Clicks in other apps aren't held.
 - **No** needs only an unlocked line. It can't let anything happen.
 - There's no **Always allow** and no editing of a card's wording from a phone. A card over 200 KB is answered on the Mac.
 - **A typed request is a new task**, never part of the conversation. "Yes" or "undo that" typed there is only text: it

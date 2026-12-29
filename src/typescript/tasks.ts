@@ -224,7 +224,7 @@ export function makeCardTool({
 }) {
 	return tool(
 		'show_card',
-		"Show the user a card with Yes and No before a click or key press that sends, posts, buys, pays or deletes for good. Bol can't see what a click does, so you describe it, and the card says so. " +
+		"Show the user a card with Yes and No before a click or key press that sends, posts, buys, pays or deletes for good. Bol can't see everything a click does, so you describe it, and the card says so. " +
 			'Not for a tool or command Bol holds back: just make that call, and its card is made for you.',
 		{
 			title: z.string().trim().min(1).max(120).describe('What will happen, e.g. "Post this comment on LinkedIn"'),

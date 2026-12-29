@@ -14,8 +14,9 @@ macOS 14+, Apple silicon or Intel. Signed, notarized, and it updates itself when
 > [!WARNING]
 > Bol runs Claude Code with **permission checks off**: it acts on your Mac without asking first. The exceptions are
 > deleting for good, throwing away uncommitted work, and sending, posting or buying, which wait for your yes, said out
-> loud or pressed on a card. Bol recognizes those in commands and connected services; for clicks in apps and web pages,
-> and scripts it runs from a file, it relies on Claude to ask.
+> loud or pressed on a card. Bol recognizes those in commands and connected services. In Chrome it also holds back clicks
+> that look like Send, Post or Buy, but can miss some. For clicks in other apps, deleting on a web page, and scripts it
+> runs from a file, it relies on Claude to ask.
 
 > [!NOTE]
 > Listening and plan usage use Anthropic endpoints that aren't public APIs (the ones behind Claude Code's
