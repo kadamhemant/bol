@@ -9,14 +9,22 @@ Passes encrypted messages between one Mac and its phones. What it can and can't 
 
 ## Putting it up
 
-**These steps have not been tried.** Only `local.ts` has run; `worker.ts` is checked against stand-ins for Cloudflare's
-parts. You need a Cloudflare account and its `wrangler` tool.
+You need a Cloudflare account. `bun install --config=../bunfig.toml` in this folder gets its `wrangler` tool. Tried on
+28 December 2026. From the project's folder:
 
-1. The relay, from this folder: `wrangler deploy`. Note its address and use it with `wss://`.
-2. The page: `bun phone/build.ts`, then upload `build/phone` as a site of its own, on a different account or host from the
-   relay if you can. It needs its own `https://` address, and passkeys belong to that address: moving the page means
-   pairing again. Check that it sends the headers in `phone/_headers`.
+```sh
+relay/node_modules/.bin/wrangler login --scopes account:read user:read workers_scripts:write
+relay/node_modules/.bin/wrangler deploy -c relay/wrangler.jsonc
+bun phone/build.ts && relay/node_modules/.bin/wrangler deploy -c phone/wrangler.jsonc
+relay/node_modules/.bin/wrangler logout
+```
+
+1. The relay: note its address and use it with `wss://`. An account's first `workers.dev` address can take some minutes
+   before `https` answers.
+2. The page: on a different account or host from the relay if you can. Passkeys belong to its address: moving the page
+   means pairing again. Check that it sends the headers in `phone/_headers`.
 3. On the Mac: Settings → Phone, enter both addresses and save.
 4. Pair a phone, start a task and answer a card over mobile data. Remove the phone and see that it's refused.
 
-Check in Cloudflare's dashboard that request logs are off for the relay: they would keep who connected and when.
+Both `wrangler.jsonc` files turn Cloudflare's request logs off: they would keep who connected and when. Check in its
+dashboard that they stay off.

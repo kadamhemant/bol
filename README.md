@@ -82,7 +82,7 @@ certificate named "Bol Local Signing" in Keychain Access (or set `BOL_LOCAL_IDEN
 src/swift/        the menu-bar app (app, audio, speech-to-text, text-to-speech, hud, dictation, selection, routines, undo, phone, threads, settings…)
 src/typescript/   the brain: Claude Agent SDK, compiled to one executable
 phone/            the phone's page
-relay/            passes encrypted messages between a Mac and its phones; for Cloudflare Workers, not deployed
+relay/            passes encrypted messages between a Mac and its phones; a Cloudflare Worker
 docs/             how phone access works, and what it protects against
 tests/            Swift Testing suites, and the brain's, relay's and phone line's tests
 website/          agentbol.com and the update feed (latest.json), a Cloudflare Worker

@@ -1,0 +1,10 @@
+{
+	"name": "bol-phone",
+	"compatibility_date": "2026-11-25",
+	// Only files: what `bun phone/build.ts` puts together, with the headers in _headers.
+	"assets": { "directory": "../build/phone" },
+	"workers_dev": true,
+	"preview_urls": false,
+	// Cloudflare's own request logs would keep who opened the page when.
+	"observability": { "enabled": false },
+}

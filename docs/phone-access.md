@@ -3,8 +3,9 @@
 See Bol's tasks, start new ones and answer cards from a phone. Off by default (Settings → Phone), and Bol connects
 nowhere for it until it's on and you've entered two addresses of your own: a relay and the phone's page.
 
-**State:** built and tested on one Mac, with a software passkey standing in for Face ID. It has never run on
-Cloudflare, on a real phone or over mobile data, and nobody outside the project has reviewed its security. Have that done
+**State:** tested on one Mac, also through a relay on Cloudflare, with a software passkey standing in for Face ID. One
+real phone has paired, started tasks and answered a card with Yes, which sent one email once (28 December 2026). No,
+removal and mobile data haven't been checked on it. Nobody outside the project has reviewed its security. Have that done
 before other people use it. Notifications to the phone are not built.
 
 ## The parts

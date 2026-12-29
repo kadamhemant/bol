@@ -1,5 +1,5 @@
-// The relay on Cloudflare: one Durable Object per meeting place, which sleeps while nobody says anything. It hasn't
-// run on Cloudflare yet; tests/typescript/relay.test.ts runs it against stand-ins for the parts it uses.
+// The relay on Cloudflare: one Durable Object per meeting place, which sleeps while nobody says anything. tests/typescript/
+// relay.test.ts runs it against stand-ins for the parts it uses.
 
 /// <reference path="./cloudflare.d.ts" />
 
